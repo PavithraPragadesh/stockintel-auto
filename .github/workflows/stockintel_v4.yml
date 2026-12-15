@@ -1,0 +1,66 @@
+name: StockIntel Auto v4 Pro
+
+on:
+  schedule:
+    # Runs every 30 mins during NSE Market Hours (Mon-Fri, 9:15 AM - 3:45 PM IST)
+    # IST = UTC + 5:30 -> 03:45 UTC = 09:15 IST | 10:15 UTC = 15:45 IST
+    - cron: '15,45 3-9 * * 1-5'
+    - cron: '15 10 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Execution mode (auto, force_scan, close_trade)'
+        required: false
+        default: 'force_scan'
+      trade_id:
+        description: 'Paper Trade ID to close (when mode=close_trade)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  scan-and-trade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run StockIntel v4.1 Multi-Agent Scanner
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DISPATCH_MODE: ${{ github.event.inputs.mode || 'auto' }}
+          TARGET_TRADE_ID: ${{ github.event.inputs.trade_id || '' }}
+        run: |
+          python engine_runner.py
+
+      - name: Commit & Push Updated Dashboard Data
+        run: |
+          git config --local user.email "stockintel-bot@users.noreply.github.com"
+          git config --local user.name "StockIntel Auto Bot"
+          git add docs/data.json
+          if git diff --staged --quiet; then
+            echo "No changes in docs/data.json to commit."
+          else
+            git commit -m "chore(scan): update Nifty 500 signals & paper trades [skip ci]"
+            git pull --rebase origin main || true
+            git push origin main
+          fi
