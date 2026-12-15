@@ -1,0 +1,593 @@
+import os
+import re
+import json
+import math
+import time
+import uuid
+import requests
+import numpy as np
+import pandas as pd
+from datetime import datetime
+import pytz
+
+from db_manager import DatabaseManager
+from broker_feed import MarketDataFeed, SIP_ETF_INSTRUMENTS, BOND_DEBT_INSTRUMENTS
+
+IST = pytz.timezone("Asia/Kolkata")
+INITIAL_CAPITAL = 100000.0
+MAX_OPEN_TRADES = 8
+DAILY_DRAWDOWN_LIMIT_PCT = -2.5
+
+
+def get_ist_now() -> datetime:
+    return datetime.now(IST)
+
+
+def check_market_status(now_ist: datetime) -> str:
+    if now_ist.weekday() >= 5:
+        return "WEEKEND_CLOSED"
+    mins = now_ist.hour * 60 + now_ist.minute
+    if 9 * 60 <= mins < 9 * 60 + 15:
+        return "PRE_OPEN"
+    if 9 * 60 + 15 <= mins <= 15 * 60 + 30:
+        return "LIVE_MARKET"
+    if 15 * 60 + 30 < mins <= 16 * 60 + 15:
+        return "POST_MARKET_EOD"
+    return "AFTER_HOURS"
+
+
+def compute_indicators(df: pd.DataFrame) -> dict:
+    close = df["Close"].astype(float)
+    high = df["High"].astype(float)
+    low = df["Low"].astype(float)
+    vol = df["Volume"].astype(float)
+
+    ltp = float(close.iloc[-1])
+    prev_close = float(close.iloc[-2]) if len(close) >= 2 else ltp
+    change_pct = ((ltp - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
+
+    delta = close.diff()
+    gain = delta.clip(lower=0).rolling(14).mean()
+    loss = (-delta.clip(upper=0)).rolling(14).mean()
+    rs = gain / loss.replace(0, np.nan)
+    rsi_series = 100 - (100 / (1 + rs))
+    rsi = float(rsi_series.iloc[-1]) if not np.isnan(rsi_series.iloc[-1]) else 50.0
+
+    ema20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
+    ema50 = float(close.ewm(span=50, adjust=False).mean().iloc[-1])
+
+    ema12 = close.ewm(span=12, adjust=False).mean()
+    ema26 = close.ewm(span=26, adjust=False).mean()
+    macd = ema12 - ema26
+    signal = macd.ewm(span=9, adjust=False).mean()
+    macd_hist = float((macd - signal).iloc[-1])
+
+    tr = pd.concat([
+        high - low,
+        (high - close.shift()).abs(),
+        (low - close.shift()).abs()
+    ], axis=1).max(axis=1)
+    atr = float(tr.rolling(14).mean().iloc[-1])
+    if np.isnan(atr) or atr <= 0:
+        atr = ltp * 0.015
+
+    avg_vol20 = float(vol.tail(20).mean())
+    curr_vol = float(vol.iloc[-1])
+    vol_ratio = (curr_vol / avg_vol20) if avg_vol20 > 0 else 1.0
+
+    high20 = float(high.tail(20).max())
+    low20 = float(low.tail(20).min())
+    range_pos = ((ltp - low20) / (high20 - low20)) if high20 > low20 else 0.5
+
+    return {
+        "ltp": round(ltp, 2),
+        "prev_close": round(prev_close, 2),
+        "change_pct": round(change_pct, 2),
+        "rsi": round(rsi, 2),
+        "ema20": round(ema20, 2),
+        "ema50": round(ema50, 2),
+        "macd_hist": round(macd_hist, 3),
+        "atr": round(atr, 2),
+        "vol_ratio": round(vol_ratio, 2),
+        "range_pos": round(range_pos, 3),
+    }
+
+
+def ml_win_probability(ind: dict, delivery_pct: float) -> float:
+    z = -0.35
+    if ind["ltp"] > ind["ema20"]:
+        z += 0.45
+    if ind["ema20"] > ind["ema50"]:
+        z += 0.35
+    if 45 <= ind["rsi"] <= 68:
+        z += 0.50
+    elif ind["rsi"] > 78:
+        z -= 0.45
+    elif ind["rsi"] < 32:
+        z += 0.25
+    if ind["macd_hist"] > 0:
+        z += 0.35
+    if ind["vol_ratio"] >= 1.25:
+        z += 0.40
+    if delivery_pct >= 50.0:
+        z += 0.35
+
+    prob = 1.0 / (1.0 + math.exp(-z))
+    return round(min(max(prob * 100.0, 35.0), 92.0), 1)
+
+
+def extract_json_object(text: str) -> dict:
+    if not text:
+        return {}
+    cleaned = re.sub(r"```(?:json)?", "", text, flags=re.IGNORECASE).replace("```", "").strip()
+    match = re.search(r"\{[\s\S]*\}", cleaned)
+    if not match:
+        return {}
+    try:
+        return json.loads(match.group(0))
+    except Exception:
+        return {}
+
+
+class MultiAgentDebateEngine:
+    def __init__(self):
+        self.groq_key = os.getenv("GROQ_API_KEY", "").strip()
+        self.gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+        if self.groq_key and self.gemini_key:
+            self.mode = "Groq (Bull) + Gemini (Bear)"
+        elif self.gemini_key:
+            self.mode = "Gemini Dual (Bull + Bear)"
+        elif self.groq_key:
+            self.mode = "Groq Dual (Bull + Bear)"
+        else:
+            self.mode = "Quant + ML Fallback"
+
+    def _call_groq(self, prompt: str) -> dict:
+        if not self.groq_key:
+            return {}
+        try:
+            resp = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {self.groq_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": "llama-3.3-70b-versatile",
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.2,
+                    "max_tokens": 300,
+                },
+                timeout=15,
+            )
+            if resp.status_code == 200:
+                content = resp.json()["choices"][0]["message"]["content"]
+                return extract_json_object(content)
+        except Exception as exc:
+            print(f"[AI WARNING] Groq call failed, switching to Gemini fallback: {exc}")
+        return {}
+
+    def _call_gemini(self, prompt: str) -> dict:
+        if not self.gemini_key:
+            return {}
+        for model in ("gemini-2.5-flash", "gemini-2.0-flash"):
+            try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={self.gemini_key}"
+                resp = requests.post(
+                    url,
+                    headers={"Content-Type": "application/json"},
+                    json={
+                        "contents": [{"parts": [{"text": prompt}]}],
+                        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 350},
+                    },
+                    timeout=18,
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                    text = "".join(p.get("text", "") for p in parts)
+                    parsed = extract_json_object(text)
+                    if parsed:
+                        return parsed
+            except Exception as exc:
+                print(f"[AI WARNING] Gemini ({model}) call failed: {exc}")
+        return {}
+
+    def evaluate_candidate(self, candidate: dict) -> dict:
+        sym = candidate["symbol"]
+        mod = candidate["module"]
+        ltp = candidate["ltp"]
+        rsi = candidate["rsi"]
+        vol_r = candidate["volume_ratio"]
+        chg = candidate["change_pct"]
+        ml_p = candidate["ml_win_prob"]
+        deliv = candidate["delivery_pct"]
+
+        bull_prompt = (
+            f"You are an Indian NSE equity Bull Analyst. Analyze {sym} ({mod}): "
+            f"LTP=₹{ltp}, Change={chg}%, RSI={rsi}, VolumeRatio={vol_r}x, Delivery={deliv}%, ML_Prob={ml_p}%. "
+            f'Return ONLY valid JSON: {{"bull_score": <int 40-95>, "bull_thesis": "<concise 15-word bullish catalyst>"}}'
+        )
+        bear_prompt = (
+            f"You are an Indian NSE equity Risk/Bear Analyst. Critique {sym} ({mod}): "
+            f"LTP=₹{ltp}, Change={chg}%, RSI={rsi}, VolumeRatio={vol_r}x, Delivery={deliv}%, ML_Prob={ml_p}%. "
+            f'Return ONLY valid JSON: {{"bear_score": <int 20-85>, "bear_risk": "<concise 15-word downside risk>"}}'
+        )
+
+        bull_res = self._call_groq(bull_prompt) if self.groq_key else {}
+        if not bull_res and self.gemini_key:
+            bull_res = self._call_gemini(bull_prompt)
+
+        bear_res = self._call_gemini(bear_prompt) if self.gemini_key else {}
+        if not bear_res and self.groq_key:
+            bear_res = self._call_groq(bear_prompt)
+
+        bull_score = int(bull_res.get("bull_score", min(92, max(52, int(ml_p + (8 if vol_r > 1.3 else 0))))))
+        bear_score = int(bear_res.get("bear_score", max(25, min(75, int(100 - ml_p + (10 if rsi > 72 else 0))))))
+        bull_thesis = str(bull_res.get(
+            "bull_thesis",
+            f"Trading above key EMA with {vol_r}x volume surge and {ml_p}% ML momentum alignment."
+        ))[:160]
+        bear_risk = str(bear_res.get(
+            "bear_risk",
+            f"Watch intraday volatility near resistance if RSI ({rsi}) cools or broad Nifty weakens."
+        ))[:160]
+
+        final_score = int(round((bull_score * 0.45) + ((100 - bear_score) * 0.30) + (ml_p * 0.25)))
+        final_score = max(1, min(99, final_score))
+
+        if final_score >= 76:
+            verdict = "STRONG BUY"
+        elif final_score >= 64:
+            verdict = "BUY"
+        elif final_score >= 52:
+            verdict = "HOLD"
+        else:
+            verdict = "AVOID"
+
+        return {
+            "bull_score": bull_score,
+            "bear_score": bear_score,
+            "final_score": final_score,
+            "verdict": verdict,
+            "bull_thesis": bull_thesis,
+            "bear_risk": bear_risk,
+        }
+
+
+def atomic_write_json(filepath: str, payload: dict):
+    os.makedirs(os.path.dirname(filepath), exist_ok=True)
+    tmp_path = f"{filepath}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_path, filepath)
+
+
+def load_existing_trades_fallback(json_path: str) -> list:
+    if not os.path.exists(json_path):
+        return []
+    try:
+        with open(json_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data.get("paper_trades", [])
+    except Exception:
+        return []
+
+
+def run_engine():
+    now_ist = get_ist_now()
+    ist_str = now_ist.strftime("%d %b %Y, %I:%M %p IST")
+    today_str = now_ist.strftime("%Y-%m-%d")
+    market_status = check_market_status(now_ist)
+
+    dispatch_mode = os.getenv("DISPATCH_MODE", "auto").strip().lower()
+    target_close_id = os.getenv("TARGET_TRADE_ID", "").strip()
+
+    print(f"=== StockIntel Auto v4.1 Pro | {ist_str} | Status: {market_status} | Mode: {dispatch_mode} ===")
+
+    db = DatabaseManager()
+    db_ok = db.init_schema()
+
+    feed = MarketDataFeed()
+    ai_engine = MultiAgentDebateEngine()
+
+    trades = db.load_paper_trades() if db_ok else []
+    if not trades:
+        trades = load_existing_trades_fallback("docs/data.json")
+
+    if dispatch_mode == "close_trade" and target_close_id:
+        for t in trades:
+            if t["trade_id"] == target_close_id and t["status"] == "OPEN":
+                t["status"] = "CLOSED"
+                t["close_reason"] = "MANUAL_DASHBOARD_CLOSE"
+                t["closed_at"] = ist_str
+                print(f"[TRADE] Manually closed trade {target_close_id} ({t['symbol']}).")
+
+    universe = feed.fetch_nifty500_universe(max_symbols=250)
+    fii_dii = feed.fetch_fii_dii_activity()
+    delivery_map = feed.fetch_nse_delivery_map()
+
+    all_symbols = [u[0] for u in universe]
+    etf_symbols = [x[0] for x in SIP_ETF_INSTRUMENTS] + [x[0] for x in BOND_DEBT_INSTRUMENTS]
+    open_trade_symbols = [t["symbol"] for t in trades if t["status"] == "OPEN"]
+    fetch_list = list(dict.fromkeys(all_symbols + etf_symbols + open_trade_symbols))
+
+    ohlcv_map = feed.download_batch_ohlcv(fetch_list, period="3mo", interval="1d")
+    print(f"[FEED] Downloaded valid OHLCV history for {len(ohlcv_map)} / {len(fetch_list)} symbols.")
+
+    is_eod_squareoff = (now_ist.hour == 15 and now_ist.minute >= 15) or now_ist.hour > 15
+    for t in trades:
+        if t["status"] != "OPEN":
+            continue
+        sym = t["symbol"]
+        if sym in ohlcv_map:
+            latest_px = round(float(ohlcv_map[sym]["Close"].iloc[-1]), 2)
+            t["current_price"] = latest_px
+        else:
+            latest_px = float(t["current_price"])
+
+        entry_px = float(t["entry_price"])
+        qty = int(t["qty"])
+        pnl = round((latest_px - entry_px) * qty, 2)
+        pnl_pct = round(((latest_px - entry_px) / entry_px) * 100.0, 2) if entry_px > 0 else 0.0
+        t["pnl"] = pnl
+        t["pnl_pct"] = pnl_pct
+
+        if latest_px >= float(t["target_price"]):
+            t["status"] = "CLOSED"
+            t["close_reason"] = "TARGET_HIT"
+            t["closed_at"] = ist_str
+        elif latest_px <= float(t["stop_loss"]):
+            t["status"] = "CLOSED"
+            t["close_reason"] = "STOP_LOSS_HIT"
+            t["closed_at"] = ist_str
+        elif t["module"] == "INTRADAY" and is_eod_squareoff:
+            t["status"] = "CLOSED"
+            t["close_reason"] = "EOD_315PM_SQUAREOFF"
+            t["closed_at"] = ist_str
+
+    meta_lookup = {u[0]: (u[1], u[2]) for u in universe}
+    stage1_candidates = []
+
+    for sym in all_symbols:
+        df = ohlcv_map.get(sym)
+        if df is None or len(df) < 20:
+            continue
+        ind = compute_indicators(df)
+        ltp = ind["ltp"]
+        if ltp < 40 or ltp > 15000:
+            continue
+
+        deliv_pct = delivery_map.get(sym, round(42.0 + min(25.0, ind["vol_ratio"] * 8.0), 1))
+        name, sector = meta_lookup.get(sym, (sym, "Equity"))
+
+        is_intraday = (ind["vol_ratio"] >= 1.35 and 48 <= ind["rsi"] <= 72 and ind["change_pct"] > 0.4)
+        is_delivery = (ind["ltp"] > ind["ema20"] and ind["ema20"] > ind["ema50"] and 45 <= ind["rsi"] <= 66)
+
+        if not (is_intraday or is_delivery):
+            continue
+
+        module = "INTRADAY" if is_intraday else "DELIVERY"
+        ml_prob = ml_win_probability(ind, deliv_pct)
+
+        if module == "INTRADAY":
+            target_px = round(ltp + max(ind["atr"] * 1.4, ltp * 0.015), 2)
+            sl_px = round(ltp - max(ind["atr"] * 0.85, ltp * 0.009), 2)
+        else:
+            target_px = round(ltp + max(ind["atr"] * 2.8, ltp * 0.045), 2)
+            sl_px = round(ltp - max(ind["atr"] * 1.5, ltp * 0.022), 2)
+
+        stage1_candidates.append({
+            "symbol": sym,
+            "company_name": name,
+            "sector": sector,
+            "module": module,
+            "ltp": ltp,
+            "change_pct": ind["change_pct"],
+            "delivery_pct": deliv_pct,
+            "rsi": ind["rsi"],
+            "volume_ratio": ind["vol_ratio"],
+            "ml_win_prob": ml_prob,
+            "entry_price": ltp,
+            "target_price": target_px,
+            "stop_loss": sl_px,
+        })
+
+    stage1_candidates.sort(key=lambda x: (x["ml_win_prob"], x["volume_ratio"]), reverse=True)
+    top_shortlist = stage1_candidates[:8]
+
+    final_signals = []
+    for cand in top_shortlist:
+        debate = ai_engine.evaluate_candidate(cand)
+        cand.update(debate)
+        final_signals.append(cand)
+
+    for sym, name, sector in SIP_ETF_INSTRUMENTS[:2]:
+        df = ohlcv_map.get(sym)
+        if df is not None and len(df) >= 15:
+            ind = compute_indicators(df)
+            ltp = ind["ltp"]
+            final_signals.append({
+                "symbol": sym,
+                "company_name": name,
+                "sector": sector,
+                "module": "SIP_MF",
+                "ltp": ltp,
+                "change_pct": ind["change_pct"],
+                "delivery_pct": 85.0,
+                "rsi": ind["rsi"],
+                "volume_ratio": ind["vol_ratio"],
+                "ml_win_prob": 78.5,
+                "bull_score": 82,
+                "bear_score": 24,
+                "final_score": 81,
+                "verdict": "STRONG BUY",
+                "entry_price": ltp,
+                "target_price": round(ltp * 1.12, 2),
+                "stop_loss": round(ltp * 0.94, 2),
+                "bull_thesis": "Low-cost index compounding vehicle ideal for systematic monthly SIP accumulation.",
+                "bear_risk": "Tracks broad Nifty index drawdown during global macro sell-offs.",
+            })
+
+    for sym, name, sector in BOND_DEBT_INSTRUMENTS[:2]:
+        df = ohlcv_map.get(sym)
+        ltp = round(float(df["Close"].iloc[-1]), 2) if (df is not None and len(df) >= 2) else 1000.05
+        chg = compute_indicators(df)["change_pct"] if (df is not None and len(df) >= 15) else 0.02
+        final_signals.append({
+            "symbol": sym,
+            "company_name": name,
+            "sector": sector,
+            "module": "BOND_DEBT",
+            "ltp": ltp,
+            "change_pct": chg,
+            "delivery_pct": 99.0,
+            "rsi": 52.0,
+            "volume_ratio": 1.0,
+            "ml_win_prob": 88.0,
+            "bull_score": 85,
+            "bear_score": 15,
+            "final_score": 85,
+            "verdict": "BUY",
+            "entry_price": ltp,
+            "target_price": round(ltp * 1.068, 2),
+            "stop_loss": round(ltp * 0.985, 2),
+            "bull_thesis": "Sovereign T-Bill/G-Sec backed capital preservation with ~6.8% annualized yield.",
+            "bear_risk": "Minimal price upside; suited for parking idle cash between equity swings.",
+        })
+
+    realized_pnl = round(sum(float(t["pnl"]) for t in trades if t["status"] == "CLOSED"), 2)
+    unrealized_pnl = round(sum(float(t["pnl"]) for t in trades if t["status"] == "OPEN"), 2)
+    total_pnl = round(realized_pnl + unrealized_pnl, 2)
+    daily_drawdown_pct = (total_pnl / INITIAL_CAPITAL) * 100.0
+
+    open_trades = [t for t in trades if t["status"] == "OPEN"]
+    open_symbols_set = {t["symbol"] for t in open_trades}
+    circuit_breaker_active = daily_drawdown_pct <= DAILY_DRAWDOWN_LIMIT_PCT
+
+    if not circuit_breaker_active and len(open_trades) < MAX_OPEN_TRADES and dispatch_mode != "close_trade":
+        for sig in final_signals:
+            if len([t for t in trades if t["status"] == "OPEN"]) >= MAX_OPEN_TRADES:
+                break
+            if sig["verdict"] not in ("STRONG BUY", "BUY"):
+                continue
+            if sig["symbol"] in open_symbols_set:
+                continue
+            if sig["module"] == "INTRADAY" and is_eod_squareoff:
+                continue
+
+            alloc = 12000.0
+            qty = max(1, int(alloc // float(sig["entry_price"])))
+            new_trade = {
+                "trade_id": f"PT-{uuid.uuid4().hex[:6].upper()}",
+                "symbol": sig["symbol"],
+                "company_name": sig["company_name"],
+                "module": sig["module"],
+                "side": "BUY",
+                "qty": qty,
+                "entry_price": sig["entry_price"],
+                "current_price": sig["entry_price"],
+                "target_price": sig["target_price"],
+                "stop_loss": sig["stop_loss"],
+                "pnl": 0.0,
+                "pnl_pct": 0.0,
+                "status": "OPEN",
+                "close_reason": None,
+                "opened_at": ist_str,
+                "closed_at": None,
+            }
+            trades.insert(0, new_trade)
+            open_symbols_set.add(sig["symbol"])
+            print(f"[PAPER TRADE] Opened {new_trade['trade_id']} | {sig['symbol']} ({sig['module']}) x {qty} @ ₹{sig['entry_price']}")
+
+    open_trades = [t for t in trades if t["status"] == "OPEN"]
+    closed_trades = [t for t in trades if t["status"] == "CLOSED"]
+    invested_amount = round(sum(float(t["entry_price"]) * int(t["qty"]) for t in open_trades), 2)
+    realized_pnl = round(sum(float(t["pnl"]) for t in closed_trades), 2)
+    unrealized_pnl = round(sum(float(t["pnl"]) for t in open_trades), 2)
+    total_pnl = round(realized_pnl + unrealized_pnl, 2)
+    total_capital = round(INITIAL_CAPITAL + total_pnl, 2)
+
+    wins = sum(1 for t in closed_trades if float(t["pnl"]) > 0)
+    win_rate = round((wins / len(closed_trades)) * 100.0, 1) if closed_trades else (
+        round(sum(1 for t in open_trades if float(t["pnl"]) >= 0) / len(open_trades) * 100.0, 1) if open_trades else 0.0
+    )
+
+    all_perf = [(t["symbol"], float(t["pnl_pct"]), float(t["pnl"])) for t in trades]
+    if all_perf:
+        all_perf.sort(key=lambda x: x[1], reverse=True)
+        top_gainer_sym, top_gainer_pct, top_gainer_pnl = all_perf[0]
+    elif final_signals:
+        best_sig = max(final_signals, key=lambda x: x["change_pct"])
+        top_gainer_sym, top_gainer_pct, top_gainer_pnl = best_sig["symbol"], best_sig["change_pct"], 0.0
+    else:
+        top_gainer_sym, top_gainer_pct, top_gainer_pnl = "-", 0.0, 0.0
+
+    avg_sig_score = int(np.mean([s["final_score"] for s in final_signals])) if final_signals else 60
+    pnl_bonus = max(-15, min(20, int((total_pnl / INITIAL_CAPITAL) * 400)))
+    daily_score = max(10, min(100, int(avg_sig_score * 0.75 + (win_rate * 0.25 if closed_trades else 15) + pnl_bonus)))
+
+    summary = {
+        "app_version": "StockIntel Auto v4.1 Pro",
+        "ist_time_str": ist_str,
+        "market_status": market_status,
+        "ai_mode": ai_engine.mode,
+        "db_connected": db_ok,
+        "universe_count": len(all_symbols),
+        "stage1_passed": len(stage1_candidates),
+        "daily_score": daily_score,
+        "circuit_breaker_active": circuit_breaker_active,
+        "fii_net_cr": fii_dii["fii_net_cr"],
+        "dii_net_cr": fii_dii["dii_net_cr"],
+    }
+
+    portfolio = {
+        "initial_capital": INITIAL_CAPITAL,
+        "total_capital": total_capital,
+        "invested_amount": invested_amount,
+        "available_cash": round(max(0.0, total_capital - invested_amount), 2),
+        "realized_pnl": realized_pnl,
+        "unrealized_pnl": unrealized_pnl,
+        "total_pnl": total_pnl,
+        "total_pnl_pct": round((total_pnl / INITIAL_CAPITAL) * 100.0, 2),
+        "open_count": len(open_trades),
+        "closed_count": len(closed_trades),
+        "win_rate": win_rate,
+        "top_gainer": top_gainer_sym,
+        "top_gainer_pct": top_gainer_pct,
+        "top_gainer_pnl": top_gainer_pnl,
+    }
+
+    history_row = {
+        "trade_date": today_str,
+        "total_capital": total_capital,
+        "invested_amount": invested_amount,
+        "realized_pnl": realized_pnl,
+        "unrealized_pnl": unrealized_pnl,
+        "total_pnl": total_pnl,
+        "win_rate": win_rate,
+        "daily_score": daily_score,
+        "top_gainer": top_gainer_sym,
+        "top_gainer_pct": top_gainer_pct,
+    }
+
+    if db_ok:
+        db.upsert_paper_trades(trades)
+        db.save_scan_and_history(summary, final_signals, history_row)
+        history_list = db.load_daily_history(limit=30)
+    else:
+        history_list = [history_row]
+
+    output_payload = {
+        "summary": summary,
+        "portfolio": portfolio,
+        "signals": final_signals,
+        "paper_trades": trades[:60],
+        "daily_history": history_list,
+    }
+
+    atomic_write_json("docs/data.json", output_payload)
+    print(f"[DONE] Exported docs/data.json | Signals: {len(final_signals)} | Open Trades: {len(open_trades)} | Total P&L: ₹{total_pnl}")
+
+
+if __name__ == "__main__":
+    run_engine()
