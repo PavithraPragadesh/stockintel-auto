@@ -7,7 +7,6 @@
   <link rel="manifest" href="manifest.json" />
   <meta name="theme-color" content="#0b1120" />
   <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png" />
-  <link rel="apple-touch-icon" href="icon-192.png" />
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
   <style>
@@ -122,7 +121,7 @@
     <section id="tradesSection" class="hidden card overflow-hidden">
       <div class="p-4 border-b border-slate-800 flex items-center justify-between">
         <h2 class="font-semibold text-sm text-white">Automated Paper-Trading Ledger</h2>
-        <span class="text-xs text-slate-400">Auto Target / Trailing SL / 3:15 PM Intraday Square-Off</span>
+        <span class="text-xs text-slate-400">Auto Trailing SL / Target / 3:15 PM Square-Off</span>
       </div>
       <div class="overflow-x-auto">
         <table class="w-full text-left text-xs">
@@ -131,7 +130,7 @@
               <th class="px-4 py-3">Stock</th>
               <th class="px-4 py-3">Module</th>
               <th class="px-4 py-3">Qty</th>
-              <th class="px-4 py-3">Entry → Exit/LTP</th>
+              <th class="px-4 py-3">Entry → LTP</th>
               <th class="px-4 py-3">Today's Price</th>
               <th class="px-4 py-3">Target / SL</th>
               <th class="px-4 py-3">Net P&L</th>
@@ -139,4 +138,364 @@
               <th class="px-4 py-3 text-right">Action</th>
             </tr>
           </thead>
-          <tbody id="tradesTableBody" class="divide-y divide
+          <tbody id="tradesTableBody" class="divide-y divide-slate-800"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Daily History View -->
+    <section id="historySection" class="hidden space-y-4">
+      <div class="card p-4">
+        <h2 class="font-semibold text-sm text-white mb-3">Equity Curve & Daily P&L History (Neon PostgreSQL)</h2>
+        <div class="h-56">
+          <canvas id="pnlChart"></canvas>
+        </div>
+      </div>
+      <div class="card overflow-x-auto">
+        <table class="w-full text-left text-xs">
+          <thead class="bg-slate-900/70 text-slate-400 uppercase">
+            <tr>
+              <th class="px-4 py-3">Date</th>
+              <th class="px-4 py-3">Capital</th>
+              <th class="px-4 py-3">Invested</th>
+              <th class="px-4 py-3">Total P&L</th>
+              <th class="px-4 py-3">Win Rate</th>
+              <th class="px-4 py-3">Top Gainer</th>
+              <th class="px-4 py-3">Score</th>
+            </tr>
+          </thead>
+          <tbody id="historyTableBody" class="divide-y divide-slate-800"></tbody>
+        </table>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- Cloud Token Modal -->
+  <div id="tokenModal" class="hidden fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+    <div class="card max-w-md w-full p-5 space-y-4">
+      <div class="flex items-center justify-between">
+        <h3 class="font-bold text-base text-white">GitHub Cloud Action Trigger Setup</h3>
+        <button onclick="closeTokenModal()" class="text-slate-400 hover:text-white text-sm">✕</button>
+      </div>
+      <p class="text-xs text-slate-400 leading-relaxed">
+        Stored locally in your browser only. Enables instant <strong>Scan Now</strong> and manual trade <strong>Close</strong> buttons directly from GitHub Pages.
+      </p>
+      <div class="space-y-3 text-xs">
+        <div>
+          <label class="block text-slate-300 mb-1">Repository (owner/repo)</label>
+          <input id="cfgRepo" type="text" placeholder="e.g. PavithraPragadesh/stockintel-auto" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+        </div>
+        <div>
+          <label class="block text-slate-300 mb-1">Branch</label>
+          <input id="cfgBranch" type="text" value="main" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+        </div>
+        <div>
+          <label class="block text-slate-300 mb-1">Fine-Grained GitHub PAT (Actions: Read & Write)</label>
+          <input id="cfgToken" type="password" placeholder="github_pat_..." class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+        </div>
+      </div>
+      <div class="flex justify-end gap-2 pt-2">
+        <button onclick="closeTokenModal()" class="px-3 py-1.5 rounded-lg bg-slate-800 text-xs text-slate-300">Cancel</button>
+        <button onclick="saveTokenConfig()" class="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let appData = null;
+    let activeTab = 'ALL';
+    let pnlChartInstance = null;
+
+    function fmtINR(val) {
+      const num = Number(val || 0);
+      return '₹' + num.toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+    }
+
+    function showBanner(msg, type = 'info') {
+      const el = document.getElementById('toastBanner');
+      el.classList.remove('hidden', 'bg-blue-950/60', 'border-blue-500/40', 'text-blue-200', 'bg-emerald-950/60', 'border-emerald-500/40', 'text-emerald-200', 'bg-rose-950/60', 'border-rose-500/40', 'text-rose-200');
+      if (type === 'success') el.classList.add('bg-emerald-950/60', 'border-emerald-500/40', 'text-emerald-200');
+      else if (type === 'error') el.classList.add('bg-rose-950/60', 'border-rose-500/40', 'text-rose-200');
+      else el.classList.add('bg-blue-950/60', 'border-blue-500/40', 'text-blue-200');
+      el.textContent = msg;
+    }
+
+    function setTab(tab) {
+      activeTab = tab;
+      ['ALL', 'INTRADAY', 'DELIVERY', 'SIP_MF', 'BOND_DEBT', 'TRADES', 'HISTORY'].forEach(t => {
+        const btn = document.getElementById('tab-' + t);
+        if (btn) btn.className = (t === tab ? 'tab-active' : 'tab-inactive') + ' px-3.5 py-1.5 rounded-lg text-xs font-semibold transition';
+      });
+      renderActiveView();
+    }
+
+    function renderActiveView() {
+      if (!appData) return;
+      const sigSec = document.getElementById('signalsSection');
+      const trdSec = document.getElementById('tradesSection');
+      const hisSec = document.getElementById('historySection');
+
+      sigSec.classList.add('hidden');
+      trdSec.classList.add('hidden');
+      hisSec.classList.add('hidden');
+
+      if (activeTab === 'TRADES') {
+        trdSec.classList.remove('hidden');
+        renderTradesTable();
+      } else if (activeTab === 'HISTORY') {
+        hisSec.classList.remove('hidden');
+        renderHistoryView();
+      } else {
+        sigSec.classList.remove('hidden');
+        renderSignalsGrid();
+      }
+    }
+
+    function renderSignalsGrid() {
+      const container = document.getElementById('signalsSection');
+      const signals = (appData.signals || []).filter(s => activeTab === 'ALL' || s.module === activeTab);
+
+      if (!signals.length) {
+        container.innerHTML = `<div class="card p-6 col-span-full text-center text-xs text-slate-400">No signals in this category yet. Click <strong>Scan Now</strong> or wait for the next 30-minute NSE scan.</div>`;
+        return;
+      }
+
+      container.innerHTML = signals.map(s => {
+        const badgeCls = s.verdict.includes('BUY') ? 'badge-buy' : (s.verdict === 'HOLD' ? 'badge-hold' : 'badge-avoid');
+        const chgColor = s.change_pct >= 0 ? 'text-emerald-400' : 'text-rose-400';
+        return `
+          <div class="card p-4 flex flex-col justify-between space-y-3">
+            <div>
+              <div class="flex items-start justify-between gap-2">
+                <div>
+                  <span class="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded bg-slate-800 text-blue-300 font-semibold">${s.module.replace('_', ' ')}</span>
+                  <h3 class="font-bold text-base text-white mt-1.5">${s.symbol} <span class="text-xs font-normal text-slate-400">• ${s.sector}</span></h3>
+                  <p class="text-[11px] text-slate-400 truncate">${s.company_name}</p>
+                </div>
+                <span class="text-[11px] font-bold px-2.5 py-1 rounded-lg ${badgeCls}">${s.verdict}</span>
+              </div>
+
+              <div class="grid grid-cols-3 gap-2 mt-3 p-2.5 rounded-xl bg-slate-900/80 text-xs">
+                <div>
+                  <p class="text-[10px] text-slate-400">LTP</p>
+                  <p class="font-bold text-white">${fmtINR(s.ltp)}</p>
+                  <p class="text-[10px] ${chgColor}">${s.change_pct >= 0 ? '+' : ''}${s.change_pct}%</p>
+                </div>
+                <div>
+                  <p class="text-[10px] text-slate-400">Target</p>
+                  <p class="font-bold text-emerald-400">${fmtINR(s.target_price)}</p>
+                  <p class="text-[10px] text-slate-400">SL: ${fmtINR(s.stop_loss)}</p>
+                </div>
+                <div>
+                  <p class="text-[10px] text-slate-400">AI Score</p>
+                  <p class="font-bold text-amber-400">${s.final_score}/100</p>
+                  <p class="text-[10px] text-slate-400">ML: ${s.ml_win_prob}%</p>
+                </div>
+              </div>
+
+              <div class="mt-3 space-y-1.5 text-[11px]">
+                <p class="text-emerald-300/90"><strong>Bull (${s.bull_score}):</strong> ${s.bull_thesis}</p>
+                <p class="text-rose-300/90"><strong>Bear (${s.bear_score}):</strong> ${s.bear_risk}</p>
+              </div>
+            </div>
+
+            <div class="pt-2 border-t border-slate-800 flex items-center justify-between text-[11px] text-slate-400">
+              <span>RSI: <strong class="text-slate-200">${s.rsi}</strong></span>
+              <span>Vol: <strong class="text-slate-200">${s.volume_ratio}x</strong></span>
+              <span>Deliv: <strong class="text-slate-200">${s.delivery_pct}%</strong></span>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function renderTradesTable() {
+      const tbody = document.getElementById('tradesTableBody');
+      const trades = appData.paper_trades || [];
+      if (!trades.length) {
+        tbody.innerHTML = `<tr><td colspan="9" class="px-4 py-6 text-center text-slate-400">No paper trades recorded yet.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = trades.map(t => {
+        const pnlColor = t.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400';
+        const isOpen = t.status === 'OPEN';
+        const todaysPx = Number(t.todays_price ?? t.current_price ?? t.entry_price);
+        const entryPx = Number(t.entry_price || 0);
+        const postExitDeltaPct = entryPx > 0 ? (((todaysPx - entryPx) / entryPx) * 100).toFixed(2) : '0.00';
+        const todayColor = todaysPx >= entryPx ? 'text-emerald-400' : 'text-rose-400';
+        return `
+          <tr class="hover:bg-slate-900/40">
+            <td class="px-4 py-3 font-semibold text-white">${t.symbol}<div class="text-[10px] text-slate-400">${t.trade_id}</div></td>
+            <td class="px-4 py-3 text-slate-300">${t.module}</td>
+            <td class="px-4 py-3 text-slate-300">${t.qty}</td>
+            <td class="px-4 py-3 text-slate-200">${fmtINR(t.entry_price)} → <strong>${fmtINR(t.current_price)}</strong></td>
+            <td class="px-4 py-3 font-semibold ${todayColor}">${fmtINR(todaysPx)}<div class="text-[10px] text-slate-400">${Number(postExitDeltaPct) >= 0 ? '+' : ''}${postExitDeltaPct}% vs Entry</div></td>
+            <td class="px-4 py-3 text-slate-300"><span class="text-emerald-400">${fmtINR(t.target_price)}</span> / <span class="text-rose-400">${fmtINR(t.stop_loss)}</span></td>
+            <td class="px-4 py-3 font-bold ${pnlColor}">${t.pnl >= 0 ? '+' : ''}${fmtINR(t.pnl)} (${t.pnl_pct}%)</td>
+            <td class="px-4 py-3">
+              <span class="px-2 py-0.5 rounded text-[10px] font-semibold ${isOpen ? 'bg-blue-500/20 text-blue-300' : 'bg-slate-800 text-slate-400'}">
+                ${t.status}${t.close_reason ? ' • ' + t.close_reason : ''}
+              </span>
+            </td>
+            <td class="px-4 py-3 text-right">
+              ${isOpen ? `<button onclick="triggerCloudWorkflow('close_trade', '${t.trade_id}')" class="px-2.5 py-1 rounded bg-rose-600/80 hover:bg-rose-600 text-white text-[11px] font-semibold">Close</button>` : '<span class="text-slate-500">-</span>'}
+            </td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    function renderHistoryView() {
+      const hist = appData.daily_history || [];
+      const tbody = document.getElementById('historyTableBody');
+      tbody.innerHTML = [...hist].reverse().map(h => {
+        const pnlColor = h.total_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400';
+        return `
+          <tr>
+            <td class="px-4 py-3 font-medium text-white">${h.trade_date}</td>
+            <td class="px-4 py-3 text-slate-200">${fmtINR(h.total_capital)}</td>
+            <td class="px-4 py-3 text-slate-300">${fmtINR(h.invested_amount)}</td>
+            <td class="px-4 py-3 font-bold ${pnlColor}">${h.total_pnl >= 0 ? '+' : ''}${fmtINR(h.total_pnl)}</td>
+            <td class="px-4 py-3 text-slate-300">${h.win_rate}%</td>
+            <td class="px-4 py-3 text-emerald-300">${h.top_gainer || '-'} (${h.top_gainer_pct || 0}%)</td>
+            <td class="px-4 py-3 font-bold text-amber-400">${h.daily_score}/100</td>
+          </tr>
+        `;
+      }).join('');
+
+      const ctx = document.getElementById('pnlChart').getContext('2d');
+      if (pnlChartInstance) pnlChartInstance.destroy();
+      pnlChartInstance = new Chart(ctx, {
+        type: 'line',
+        data: {
+          labels: hist.map(h => h.trade_date),
+          datasets: [{
+            label: 'Total Virtual Capital (₹)',
+            data: hist.map(h => h.total_capital),
+            borderColor: '#3b82f6',
+            backgroundColor: 'rgba(59, 130, 246, 0.15)',
+            fill: true,
+            tension: 0.3
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: { legend: { labels: { color: '#cbd5e1' } } },
+          scales: {
+            x: { ticks: { color: '#94a3b8' }, grid: { color: '#1e293b' } },
+            y: { ticks: { color: '#94a3b8' }, grid: { color: '#1e293b' } }
+          }
+        }
+      });
+    }
+
+    async function loadDashboard(manualRefresh = false) {
+      try {
+        const res = await fetch('data.json?t=' + Date.now());
+        if (!res.ok) throw new Error('data.json not generated yet');
+        appData = await res.json();
+
+        const s = appData.summary;
+        const p = appData.portfolio;
+
+        document.getElementById('marketBadge').textContent = s.market_status.replace('_', ' ');
+        document.getElementById('lastUpdated').textContent = 'Last Scan: ' + s.ist_time_str;
+        document.getElementById('kpiCapital').textContent = fmtINR(p.total_capital);
+        document.getElementById('kpiCash').textContent = 'Available Cash: ' + fmtINR(p.available_cash);
+        document.getElementById('kpiInvested').textContent = fmtINR(p.invested_amount);
+        document.getElementById('kpiOpenCount').textContent = `${p.open_count} Open | ${p.closed_count} Closed`;
+
+        const pnlEl = document.getElementById('kpiTotalPnl');
+        pnlEl.textContent = `${p.total_pnl >= 0 ? '+' : ''}${fmtINR(p.total_pnl)} (${p.total_pnl_pct}%)`;
+        pnlEl.className = 'text-xl sm:text-2xl font-bold mt-1 ' + (p.total_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400');
+        document.getElementById('kpiRealizedSplit').textContent = `Realized: ${fmtINR(p.realized_pnl)} | Open: ${fmtINR(p.unrealized_pnl)}`;
+
+        document.getElementById('kpiTopGainer').textContent = p.top_gainer !== '-' ? `${p.top_gainer} (${p.top_gainer_pct >= 0 ? '+' : ''}${p.top_gainer_pct}%)` : '-';
+        document.getElementById('kpiTopGainerSub').textContent = `Win Rate: ${p.win_rate}%`;
+        document.getElementById('kpiDailyScore').textContent = s.daily_score;
+        document.getElementById('kpiAiMode').textContent = 'AI: ' + s.ai_mode;
+
+        document.getElementById('statUniverse').textContent = s.universe_count;
+        document.getElementById('statStage1').textContent = s.stage1_passed;
+        document.getElementById('statFii').textContent = `₹${s.fii_net_cr} Cr`;
+        document.getElementById('statDii').textContent = `₹${s.dii_net_cr} Cr`;
+
+        const dbBadge = document.getElementById('dbStatusBadge');
+        dbBadge.textContent = s.db_connected ? 'Neon DB: Connected ✓' : 'Neon DB: JSON Mode';
+        dbBadge.className = s.db_connected ? 'px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-700/40' : 'px-2 py-0.5 rounded bg-amber-950 text-amber-300';
+
+        renderActiveView();
+        if (manualRefresh) showBanner('Dashboard synced with latest cloud data.', 'success');
+      } catch (err) {
+        document.getElementById('lastUpdated').textContent = 'Awaiting first GitHub Actions scan...';
+        showBanner('No scan data found yet. Go to GitHub Actions → StockIntel Auto v4 Pro → Run workflow.', 'info');
+      }
+    }
+
+    function openTokenModal() {
+      document.getElementById('cfgRepo').value = localStorage.getItem('si_repo') || '';
+      document.getElementById('cfgBranch').value = localStorage.getItem('si_branch') || 'main';
+      document.getElementById('cfgToken').value = localStorage.getItem('si_token') || '';
+      document.getElementById('tokenModal').classList.remove('hidden');
+    }
+
+    function closeTokenModal() {
+      document.getElementById('tokenModal').classList.add('hidden');
+    }
+
+    function saveTokenConfig() {
+      localStorage.setItem('si_repo', document.getElementById('cfgRepo').value.trim());
+      localStorage.setItem('si_branch', document.getElementById('cfgBranch').value.trim() || 'main');
+      localStorage.setItem('si_token', document.getElementById('cfgToken').value.trim());
+      closeTokenModal();
+      showBanner('GitHub Cloud Token saved locally in browser.', 'success');
+    }
+
+    async function triggerCloudWorkflow(mode, tradeId) {
+      const repo = localStorage.getItem('si_repo');
+      const branch = localStorage.getItem('si_branch') || 'main';
+      const token = localStorage.getItem('si_token');
+
+      if (!repo || !token) {
+        openTokenModal();
+        showBanner('Configure your GitHub Repo & Fine-Grained PAT first to trigger cloud actions.', 'info');
+        return;
+      }
+
+      showBanner(`Triggering ${mode} on GitHub Actions... Please wait ~45 seconds then click Refresh.`, 'info');
+      try {
+        const resp = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/stockintel_v4.yml/dispatches`, {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${token}`,
+            'Accept': 'application/vnd.github+json',
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            ref: branch,
+            inputs: { mode: mode, trade_id: tradeId || '' }
+          })
+        });
+        if (resp.status === 204) {
+          showBanner(`Cloud workflow triggered (${mode})! Auto-refreshing in 50s...`, 'success');
+          setTimeout(() => loadDashboard(true), 50000);
+        } else {
+          const errText = await resp.text();
+          showBanner(`GitHub API error (${resp.status}): Check repo name & Actions Read/Write permission.`, 'error');
+          console.error(errText);
+        }
+      } catch (e) {
+        showBanner('Network error triggering GitHub workflow: ' + e.message, 'error');
+      }
+    }
+
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));
+    }
+
+    loadDashboard(false);
+  </script>
+</body>
+</html>
