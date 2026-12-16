@@ -15,8 +15,12 @@ from broker_feed import MarketDataFeed, SIP_ETF_INSTRUMENTS, BOND_DEBT_INSTRUMEN
 
 IST = pytz.timezone("Asia/Kolkata")
 INITIAL_CAPITAL = 100000.0
-MAX_OPEN_TRADES = 8
+MAX_OPEN_TRADES = 6
+MAX_NEW_TRADES_PER_DAY = 2
+MAX_TRADES_PER_SECTOR = 2
+MIN_CASH_RESERVE = 30000.0
 DAILY_DRAWDOWN_LIMIT_PCT = -2.5
+NIFTY_CRASH_THRESHOLD_PCT = -1.0
 
 
 def get_ist_now() -> datetime:
@@ -99,15 +103,15 @@ def ml_win_probability(ind: dict, delivery_pct: float) -> float:
         z += 0.45
     if ind["ema20"] > ind["ema50"]:
         z += 0.35
-    if 45 <= ind["rsi"] <= 68:
+    if 48 <= ind["rsi"] <= 66:
         z += 0.50
-    elif ind["rsi"] > 78:
-        z -= 0.45
+    elif ind["rsi"] > 75:
+        z -= 0.50
     elif ind["rsi"] < 32:
         z += 0.25
     if ind["macd_hist"] > 0:
-        z += 0.35
-    if ind["vol_ratio"] >= 1.25:
+        z += 0.40
+    if ind["vol_ratio"] >= 1.35:
         z += 0.40
     if delivery_pct >= 50.0:
         z += 0.35
@@ -236,9 +240,9 @@ class MultiAgentDebateEngine:
         final_score = int(round((bull_score * 0.45) + ((100 - bear_score) * 0.30) + (ml_p * 0.25)))
         final_score = max(1, min(99, final_score))
 
-        if final_score >= 76:
+        if final_score >= 78:
             verdict = "STRONG BUY"
-        elif final_score >= 64:
+        elif final_score >= 66:
             verdict = "BUY"
         elif final_score >= 52:
             verdict = "HOLD"
@@ -277,13 +281,14 @@ def load_existing_trades_fallback(json_path: str) -> list:
 def run_engine():
     now_ist = get_ist_now()
     ist_str = now_ist.strftime("%d %b %Y, %I:%M %p IST")
+    today_date_label = now_ist.strftime("%d %b %Y")
     today_str = now_ist.strftime("%Y-%m-%d")
     market_status = check_market_status(now_ist)
 
     dispatch_mode = os.getenv("DISPATCH_MODE", "auto").strip().lower()
     target_close_id = os.getenv("TARGET_TRADE_ID", "").strip()
 
-    print(f"=== StockIntel Auto v4.1 Pro | {ist_str} | Status: {market_status} | Mode: {dispatch_mode} ===")
+    print(f"=== StockIntel Auto v4.1 Pro (Upgraded) | {ist_str} | Status: {market_status} | Mode: {dispatch_mode} ===")
 
     db = DatabaseManager()
     db_ok = db.init_schema()
@@ -306,49 +311,75 @@ def run_engine():
     universe = feed.fetch_nifty500_universe(max_symbols=250)
     fii_dii = feed.fetch_fii_dii_activity()
     delivery_map = feed.fetch_nse_delivery_map()
+    meta_lookup = {u[0]: (u[1], u[2]) for u in universe}
 
+    # Include BOTH open AND closed trade symbols so Sold Shares show live Today's Price
     all_symbols = [u[0] for u in universe]
     etf_symbols = [x[0] for x in SIP_ETF_INSTRUMENTS] + [x[0] for x in BOND_DEBT_INSTRUMENTS]
-    open_trade_symbols = [t["symbol"] for t in trades if t["status"] == "OPEN"]
-    fetch_list = list(dict.fromkeys(all_symbols + etf_symbols + open_trade_symbols))
+    all_trade_symbols = [t["symbol"] for t in trades[:60]]
+    fetch_list = list(dict.fromkeys(all_symbols + etf_symbols + all_trade_symbols))
 
     ohlcv_map = feed.download_batch_ohlcv(fetch_list, period="3mo", interval="1d")
     print(f"[FEED] Downloaded valid OHLCV history for {len(ohlcv_map)} / {len(fetch_list)} symbols.")
 
+    # Nifty 50 Trend Guard (via NIFTYBEES)
+    nifty_change_pct = 0.0
+    if "NIFTYBEES" in ohlcv_map and len(ohlcv_map["NIFTYBEES"]) >= 2:
+        nifty_change_pct = compute_indicators(ohlcv_map["NIFTYBEES"])["change_pct"]
+    nifty_trend_guard = nifty_change_pct <= NIFTY_CRASH_THRESHOLD_PCT
+    if nifty_trend_guard:
+        print(f"[RISK GUARD] Nifty Trend Guard ACTIVE (NIFTYBEES {nifty_change_pct:+.2f}%). Pausing new buys.")
+
+    # Auto Trailing Stop-Loss + Sold Shares Today's Price Update
     is_eod_squareoff = (now_ist.hour == 15 and now_ist.minute >= 15) or now_ist.hour > 15
     for t in trades:
+        sym = t["symbol"]
+        if not t.get("sector"):
+            t["sector"] = meta_lookup.get(sym, (sym, "Equity"))[1]
+
+        latest_px = round(float(ohlcv_map[sym]["Close"].iloc[-1]), 2) if sym in ohlcv_map else float(t["current_price"])
+        t["todays_price"] = latest_px
+
         if t["status"] != "OPEN":
             continue
-        sym = t["symbol"]
-        if sym in ohlcv_map:
-            latest_px = round(float(ohlcv_map[sym]["Close"].iloc[-1]), 2)
-            t["current_price"] = latest_px
-        else:
-            latest_px = float(t["current_price"])
 
+        t["current_price"] = latest_px
         entry_px = float(t["entry_price"])
+        curr_sl = float(t["stop_loss"])
         qty = int(t["qty"])
         pnl = round((latest_px - entry_px) * qty, 2)
         pnl_pct = round(((latest_px - entry_px) / entry_px) * 100.0, 2) if entry_px > 0 else 0.0
         t["pnl"] = pnl
         t["pnl_pct"] = pnl_pct
 
+        if pnl_pct >= 5.0:
+            trailed_sl = round(latest_px * 0.975, 2)
+            if trailed_sl > curr_sl:
+                t["stop_loss"] = trailed_sl
+                curr_sl = trailed_sl
+                print(f"[TRAILING SL] {sym} (+{pnl_pct}%): SL trailed up to ₹{curr_sl}")
+        elif pnl_pct >= 3.0:
+            be_sl = round(entry_px * 1.002, 2)
+            if be_sl > curr_sl:
+                t["stop_loss"] = be_sl
+                curr_sl = be_sl
+                print(f"[TRAILING SL] {sym} (+{pnl_pct}%): SL locked at breakeven ₹{curr_sl}")
+
         if latest_px >= float(t["target_price"]):
             t["status"] = "CLOSED"
             t["close_reason"] = "TARGET_HIT"
             t["closed_at"] = ist_str
-        elif latest_px <= float(t["stop_loss"]):
+        elif latest_px <= curr_sl:
             t["status"] = "CLOSED"
-            t["close_reason"] = "STOP_LOSS_HIT"
+            t["close_reason"] = "TRAILING_SL_HIT" if curr_sl >= entry_px else "STOP_LOSS_HIT"
             t["closed_at"] = ist_str
         elif t["module"] == "INTRADAY" and is_eod_squareoff:
             t["status"] = "CLOSED"
             t["close_reason"] = "EOD_315PM_SQUAREOFF"
             t["closed_at"] = ist_str
 
-    meta_lookup = {u[0]: (u[1], u[2]) for u in universe}
+    # Stricter Stage-1 Quality Filter
     stage1_candidates = []
-
     for sym in all_symbols:
         df = ohlcv_map.get(sym)
         if df is None or len(df) < 20:
@@ -361,8 +392,21 @@ def run_engine():
         deliv_pct = delivery_map.get(sym, round(42.0 + min(25.0, ind["vol_ratio"] * 8.0), 1))
         name, sector = meta_lookup.get(sym, (sym, "Equity"))
 
-        is_intraday = (ind["vol_ratio"] >= 1.35 and 48 <= ind["rsi"] <= 72 and ind["change_pct"] > 0.4)
-        is_delivery = (ind["ltp"] > ind["ema20"] and ind["ema20"] > ind["ema50"] and 45 <= ind["rsi"] <= 66)
+        is_intraday = (
+            ind["vol_ratio"] >= 1.5
+            and 50 <= ind["rsi"] <= 68
+            and ind["change_pct"] > 0.6
+            and ind["ltp"] > ind["ema20"]
+            and ind["macd_hist"] > 0
+        )
+        is_delivery = (
+            ind["ltp"] > ind["ema20"]
+            and ind["ema20"] > ind["ema50"]
+            and 48 <= ind["rsi"] <= 64
+            and ind["vol_ratio"] >= 1.15
+            and ind["macd_hist"] > 0
+            and deliv_pct >= 45.0
+        )
 
         if not (is_intraday or is_delivery):
             continue
@@ -393,7 +437,7 @@ def run_engine():
             "stop_loss": sl_px,
         })
 
-    stage1_candidates.sort(key=lambda x: (x["ml_win_prob"], x["volume_ratio"]), reverse=True)
+    stage1_candidates.sort(key=lambda x: (x["ml_win_prob"], x["volume_ratio"], x["delivery_pct"]), reverse=True)
     top_shortlist = stage1_candidates[:8]
 
     final_signals = []
@@ -462,30 +506,61 @@ def run_engine():
 
     open_trades = [t for t in trades if t["status"] == "OPEN"]
     open_symbols_set = {t["symbol"] for t in open_trades}
-    circuit_breaker_active = daily_drawdown_pct <= DAILY_DRAWDOWN_LIMIT_PCT
+    sector_counts = {}
+    for t in open_trades:
+        sec_key = str(t.get("sector") or "Equity").strip().upper()
+        sector_counts[sec_key] = sector_counts.get(sec_key, 0) + 1
 
-    if not circuit_breaker_active and len(open_trades) < MAX_OPEN_TRADES and dispatch_mode != "close_trade":
+    current_invested = sum(float(t["entry_price"]) * int(t["qty"]) for t in open_trades)
+    available_cash_now = (INITIAL_CAPITAL + total_pnl) - current_invested
+
+    trades_opened_today = sum(1 for t in trades if str(t.get("opened_at", "")).startswith(today_date_label))
+    circuit_breaker_active = (daily_drawdown_pct <= DAILY_DRAWDOWN_LIMIT_PCT) or nifty_trend_guard
+    can_buy_now = (market_status == "LIVE_MARKET" or dispatch_mode == "force_scan")
+
+    # Daily Buy Limit + 30% Cash Shield + Sector Limit Guard (Max 2/sector)
+    if (
+        not circuit_breaker_active
+        and can_buy_now
+        and len(open_trades) < MAX_OPEN_TRADES
+        and dispatch_mode != "close_trade"
+    ):
         for sig in final_signals:
             if len([t for t in trades if t["status"] == "OPEN"]) >= MAX_OPEN_TRADES:
                 break
-            if sig["verdict"] not in ("STRONG BUY", "BUY"):
+            if trades_opened_today >= MAX_NEW_TRADES_PER_DAY:
+                print(f"[DAILY LIMIT] Reached max {MAX_NEW_TRADES_PER_DAY} new trades for today.")
+                break
+            if sig["verdict"] != "STRONG BUY" or sig["final_score"] < 78:
                 continue
             if sig["symbol"] in open_symbols_set:
                 continue
             if sig["module"] == "INTRADAY" and is_eod_squareoff:
                 continue
 
-            alloc = 12000.0
+            sec_key = str(sig.get("sector") or "Equity").strip().upper()
+            if sector_counts.get(sec_key, 0) >= MAX_TRADES_PER_SECTOR:
+                print(f"[SECTOR GUARD] Skipped {sig['symbol']} — already {MAX_TRADES_PER_SECTOR} open trades in {sec_key}.")
+                continue
+
+            alloc = 11000.0
+            if (available_cash_now - alloc) < MIN_CASH_RESERVE:
+                print(f"[CASH SHIELD] Preserving ₹{MIN_CASH_RESERVE:,.0f} cash reserve (Available: ₹{available_cash_now:,.0f}).")
+                break
+
             qty = max(1, int(alloc // float(sig["entry_price"])))
+            cost = round(qty * float(sig["entry_price"]), 2)
             new_trade = {
                 "trade_id": f"PT-{uuid.uuid4().hex[:6].upper()}",
                 "symbol": sig["symbol"],
                 "company_name": sig["company_name"],
+                "sector": sig.get("sector", "Equity"),
                 "module": sig["module"],
                 "side": "BUY",
                 "qty": qty,
                 "entry_price": sig["entry_price"],
                 "current_price": sig["entry_price"],
+                "todays_price": sig["entry_price"],
                 "target_price": sig["target_price"],
                 "stop_loss": sig["stop_loss"],
                 "pnl": 0.0,
@@ -497,6 +572,9 @@ def run_engine():
             }
             trades.insert(0, new_trade)
             open_symbols_set.add(sig["symbol"])
+            sector_counts[sec_key] = sector_counts.get(sec_key, 0) + 1
+            available_cash_now -= cost
+            trades_opened_today += 1
             print(f"[PAPER TRADE] Opened {new_trade['trade_id']} | {sig['symbol']} ({sig['module']}) x {qty} @ ₹{sig['entry_price']}")
 
     open_trades = [t for t in trades if t["status"] == "OPEN"]
