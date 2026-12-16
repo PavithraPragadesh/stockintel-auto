@@ -2,10 +2,9 @@ name: StockIntel Auto v4 Pro
 
 on:
   schedule:
-    # Runs every 30 mins during NSE Market Hours (Mon-Fri, 9:15 AM - 3:45 PM IST)
-    # IST = UTC + 5:30 -> 03:45 UTC = 09:15 IST | 10:15 UTC = 15:45 IST
-    - cron: '15,45 3-9 * * 1-5'
-    - cron: '15 10 * * 1-5'
+    - cron: "45 3 * * 1-5"       # 9:15 AM IST
+    - cron: "15,45 4-9 * * 1-5"  # 9:45 AM – 3:15 PM IST (every 30 mins)
+    - cron: "15 10 * * 1-5"      # 3:45 PM IST (market close)
   workflow_dispatch:
     inputs:
       mode:
