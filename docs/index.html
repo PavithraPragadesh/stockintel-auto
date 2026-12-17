@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>StockIntel Auto v4.3 Pro — Nifty 500 AI & Paper Trading</title>
+  <title>StockIntel Auto v4.4 Pro — Nifty 500 AI & Paper Trading</title>
   <link rel="manifest" href="manifest.json" />
   <meta name="theme-color" content="#0b1120" />
   <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png" />
@@ -15,8 +15,11 @@
     .badge-buy { background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.35); }
     .badge-hold { background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.35); }
     .badge-avoid { background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.35); }
+    .badge-watch { background: rgba(99, 102, 241, 0.18); color: #a5b4fc; border: 1px solid rgba(99, 102, 241, 0.38); }
     .tab-active { background: #2563eb; color: #ffffff; }
     .tab-inactive { background: #1e293b; color: #94a3b8; }
+    .tab-watch-active { background: #6366f1; color: #ffffff; }
+    .tab-watch-inactive { background: rgba(99, 102, 241, 0.14); color: #c7d2fe; border: 1px solid rgba(99, 102, 241, 0.35); }
     @keyframes pulseDot { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.4; transform: scale(0.8); } }
     .pulse-dot { animation: pulseDot 1.2s ease-in-out infinite; }
   </style>
@@ -30,7 +33,7 @@
         <div class="w-9 h-9 rounded-xl bg-blue-600 flex items-center justify-center font-bold text-white shadow">SI</div>
         <div>
           <div class="flex flex-wrap items-center gap-2">
-            <h1 class="font-bold text-base sm:text-lg text-white">StockIntel Auto <span class="text-blue-400">v4.3 Pro</span></h1>
+            <h1 class="font-bold text-base sm:text-lg text-white">StockIntel Auto <span class="text-blue-400">v4.4 Pro</span></h1>
             <span id="marketBadge" class="text-[11px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 font-medium">LOADING...</span>
             <span id="scanLivePill" class="hidden inline-flex items-center gap-1.5 text-[11px] px-2.5 py-0.5 rounded-full bg-blue-500/20 text-blue-300 border border-blue-500/40 font-semibold">
               <span class="w-2 h-2 rounded-full bg-blue-400 pulse-dot"></span>
@@ -63,7 +66,7 @@
         <span class="w-3 h-3 rounded-full bg-blue-400 pulse-dot shrink-0"></span>
         <div>
           <p id="liveScanTitle" class="text-xs sm:text-sm font-bold text-blue-200">Scanning Market Now...</p>
-          <p id="liveScanSub" class="text-[11px] text-blue-300/90 mt-0.5">Checking Nifty 500, Breadth, RS Leaders, 15m VWAP, News & Institutional AI Judge...</p>
+          <p id="liveScanSub" class="text-[11px] text-blue-300/90 mt-0.5">Scanning A–Z NSE Stocks, Breadth, RS Leaders, 15m VWAP, News & Institutional AI Judge...</p>
         </div>
       </div>
       <div class="text-right">
@@ -115,8 +118,9 @@
     <section class="card px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-300">
       <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5">
         <span>Today's Scan: <strong id="statScanCount" class="text-blue-400">#-</strong></span>
-        <span>Nifty 500 Scanned: <strong id="statUniverse" class="text-white">0</strong></span>
+        <span>A–Z Scanned: <strong id="statUniverse" class="text-white">0</strong></span>
         <span>Stage-1 Passed: <strong id="statStage1" class="text-blue-400">0</strong></span>
+        <span>50–80 Analyzed: <strong id="statWatch5080" class="text-indigo-300">0</strong></span>
         <span>India VIX: <strong id="statVix" class="text-emerald-400">--</strong></span>
         <span>Nifty Trend: <strong id="statNifty" class="text-slate-200">--</strong></span>
         <span>Breadth: <strong id="statBreadth" class="text-slate-200">--</strong></span>
@@ -130,18 +134,61 @@
     </section>
 
     <!-- Navigation Tabs -->
-    <div class="flex flex-wrap gap-2">
+    <div class="flex flex-wrap gap-2 items-center">
       <button onclick="setTab('ALL')" id="tab-ALL" class="tab-active px-3.5 py-1.5 rounded-lg text-xs font-semibold transition">All AI Picks</button>
       <button onclick="setTab('INTRADAY')" id="tab-INTRADAY" class="tab-inactive px-3.5 py-1.5 rounded-lg text-xs font-semibold transition">Intraday</button>
       <button onclick="setTab('DELIVERY')" id="tab-DELIVERY" class="tab-inactive px-3.5 py-1.5 rounded-lg text-xs font-semibold transition">Delivery Swing</button>
       <button onclick="setTab('SIP_MF')" id="tab-SIP_MF" class="tab-inactive px-3.5 py-1.5 rounded-lg text-xs font-semibold transition">SIP & ETFs</button>
       <button onclick="setTab('BOND_DEBT')" id="tab-BOND_DEBT" class="tab-inactive px-3.5 py-1.5 rounded-lg text-xs font-semibold transition">Bonds & G-Sec</button>
+      <button onclick="setTab('WATCH_50_80')" id="tab-WATCH_50_80" class="tab-watch-inactive px-3.5 py-1.5 rounded-lg text-xs font-semibold transition">50–80 Analyzed (0)</button>
       <button onclick="setTab('TRADES')" id="tab-TRADES" class="tab-inactive px-3.5 py-1.5 rounded-lg text-xs font-semibold transition">Paper Trades</button>
       <button onclick="setTab('HISTORY')" id="tab-HISTORY" class="tab-inactive px-3.5 py-1.5 rounded-lg text-xs font-semibold transition">Daily History</button>
     </div>
 
     <!-- Signals Grid View -->
     <section id="signalsSection" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4"></section>
+
+    <!-- Separate 50-80 Analyzed Stocks Section -->
+    <section id="watch5080Section" class="hidden space-y-4">
+      <div class="card p-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 class="font-bold text-sm sm:text-base text-white flex items-center gap-2">
+            50 – 80 Analyzed Stocks Watchlist
+            <span id="watch5080TotalBadge" class="text-[11px] px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/35">0 stocks</span>
+          </h2>
+          <p class="text-[11px] text-slate-400 mt-0.5">
+            Separate view of all analyzed NSE stocks scoring between <strong>50 and 80</strong> (AI-debated & Quant-screened). Auto-trading executes strictly on top STRONG BUY picks.
+          </p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button onclick="setWatchFilter('ALL')" id="wf-ALL" class="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-indigo-600 text-white">All (50–80)</button>
+          <button onclick="setWatchFilter('70_80')" id="wf-70_80" class="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-800 text-slate-300">70–80 Near Buy</button>
+          <button onclick="setWatchFilter('60_69')" id="wf-60_69" class="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-800 text-slate-300">60–69 Watch</button>
+          <button onclick="setWatchFilter('50_59')" id="wf-50_59" class="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-800 text-slate-300">50–59 Neutral</button>
+          <button onclick="setWatchFilter('AI')" id="wf-AI" class="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-800 text-emerald-300 border border-emerald-500/25">AI Reviewed</button>
+          <input id="watchSearch" oninput="renderWatch5080()" type="text" placeholder="Search stock/sector..." class="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white w-36 sm:w-44 focus:outline-none focus:border-indigo-500" />
+        </div>
+      </div>
+
+      <div class="card overflow-hidden">
+        <div class="overflow-x-auto">
+          <table class="w-full text-left text-xs">
+            <thead class="bg-slate-900/80 text-slate-400 uppercase text-[10px]">
+              <tr>
+                <th class="px-4 py-3">Stock & Sector</th>
+                <th class="px-4 py-3">Score (50–80)</th>
+                <th class="px-4 py-3">Type / Mode</th>
+                <th class="px-4 py-3">LTP & Day Chg</th>
+                <th class="px-4 py-3">RS / RSI / Vol</th>
+                <th class="px-4 py-3">Target / SL (R:R)</th>
+                <th class="px-4 py-3">Analysis Notes</th>
+              </tr>
+            </thead>
+            <tbody id="watch5080TableBody" class="divide-y divide-slate-800"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
 
     <!-- Paper Trades View -->
     <section id="tradesSection" class="hidden card overflow-hidden">
@@ -231,6 +278,7 @@
   <script>
     let appData = null;
     let activeTab = 'ALL';
+    let watchFilter = 'ALL';
     let pnlChartInstance = null;
 
     // Live Scan Tracking State
@@ -257,7 +305,6 @@
     function detectRepoSlug() {
       const saved = (localStorage.getItem('si_repo') || '').trim();
       if (saved && saved.includes('/')) return saved;
-      // Auto-detect from GitHub Pages URL: https://<owner>.github.io/<repo>/
       const host = window.location.hostname || '';
       if (host.endsWith('.github.io')) {
         const owner = host.replace('.github.io', '');
@@ -351,7 +398,6 @@
         const runs = json.workflow_runs || [];
         if (!runs.length) return;
 
-        // Calculate realistic full workflow average duration from completed runs
         const completedDurations = runs
           .filter(r => r.status === 'completed' && r.run_started_at && r.updated_at)
           .map(r => (new Date(r.updated_at).getTime() - new Date(r.run_started_at).getTime()) / 1000)
@@ -381,14 +427,12 @@
                 'success'
               );
             } else {
-              // Retry data.json once Pages finishes deploying (~15-30s)
               setTimeout(async () => {
                 await loadDashboard(false);
                 waitingForDataPublish = false;
               }, 15000);
             }
           }
-          // Stay safely inside GitHub's 60 req/hr unauthenticated limit when idle
           scheduleNextPoll(token ? 25000 : 75000);
         }
       } catch (err) {
@@ -403,24 +447,50 @@
 
     function setTab(tab) {
       activeTab = tab;
-      ['ALL', 'INTRADAY', 'DELIVERY', 'SIP_MF', 'BOND_DEBT', 'TRADES', 'HISTORY'].forEach(t => {
+      ['ALL', 'INTRADAY', 'DELIVERY', 'SIP_MF', 'BOND_DEBT', 'WATCH_50_80', 'TRADES', 'HISTORY'].forEach(t => {
         const btn = document.getElementById('tab-' + t);
-        if (btn) btn.className = (t === tab ? 'tab-active' : 'tab-inactive') + ' px-3.5 py-1.5 rounded-lg text-xs font-semibold transition';
+        if (!btn) return;
+        if (t === 'WATCH_50_80') {
+          btn.className = (t === tab ? 'tab-watch-active' : 'tab-watch-inactive') + ' px-3.5 py-1.5 rounded-lg text-xs font-semibold transition';
+        } else {
+          btn.className = (t === tab ? 'tab-active' : 'tab-inactive') + ' px-3.5 py-1.5 rounded-lg text-xs font-semibold transition';
+        }
       });
       renderActiveView();
+    }
+
+    function setWatchFilter(filter) {
+      watchFilter = filter;
+      ['ALL', '70_80', '60_69', '50_59', 'AI'].forEach(f => {
+        const btn = document.getElementById('wf-' + f);
+        if (!btn) return;
+        if (f === filter) {
+          btn.className = 'px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-indigo-600 text-white';
+        } else {
+          btn.className = f === 'AI'
+            ? 'px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-800 text-emerald-300 border border-emerald-500/25'
+            : 'px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-800 text-slate-300';
+        }
+      });
+      renderWatch5080();
     }
 
     function renderActiveView() {
       if (!appData) return;
       const sigSec = document.getElementById('signalsSection');
+      const w5080Sec = document.getElementById('watch5080Section');
       const trdSec = document.getElementById('tradesSection');
       const hisSec = document.getElementById('historySection');
 
       sigSec.classList.add('hidden');
+      w5080Sec.classList.add('hidden');
       trdSec.classList.add('hidden');
       hisSec.classList.add('hidden');
 
-      if (activeTab === 'TRADES') {
+      if (activeTab === 'WATCH_50_80') {
+        w5080Sec.classList.remove('hidden');
+        renderWatch5080();
+      } else if (activeTab === 'TRADES') {
         trdSec.classList.remove('hidden');
         renderTradesTable();
       } else if (activeTab === 'HISTORY') {
@@ -437,7 +507,7 @@
       const signals = (appData.signals || []).filter(s => activeTab === 'ALL' || s.module === activeTab);
 
       if (!signals.length) {
-        container.innerHTML = `<div class="card p-6 col-span-full text-center text-xs text-slate-400">No signals passed the strict quality filters in this category. Click <strong>Scan Now</strong> or wait for the next 30-minute NSE scan.</div>`;
+        container.innerHTML = `<div class="card p-6 col-span-full text-center text-xs text-slate-400">No top picks in this category right now. Check the separate <button onclick="setTab('WATCH_50_80')" class="text-indigo-400 underline font-semibold">50–80 Analyzed</button> tab or click <strong>Scan Now</strong>.</div>`;
         return;
       }
 
@@ -510,6 +580,90 @@
               <span>Deliv: <strong class="text-slate-200">${s.delivery_pct}%</strong></span>
             </div>
           </div>
+        `;
+      }).join('');
+    }
+
+    function renderWatch5080() {
+      const tbody = document.getElementById('watch5080TableBody');
+      const allItems = appData.analyzed_50_80 || [];
+      const q = (document.getElementById('watchSearch')?.value || '').trim().toLowerCase();
+
+      const filtered = allItems.filter(item => {
+        const sc = Number(item.score || 0);
+        if (watchFilter === '70_80' && !(sc >= 70 && sc <= 80)) return false;
+        if (watchFilter === '60_69' && !(sc >= 60 && sc <= 69)) return false;
+        if (watchFilter === '50_59' && !(sc >= 50 && sc <= 59)) return false;
+        if (watchFilter === 'AI' && item.analysis_type !== 'AI + Quant') return false;
+        if (q) {
+          const hay = `${item.symbol} ${item.company_name || ''} ${item.sector || ''} ${item.reason || ''}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      document.getElementById('watch5080TotalBadge').textContent = `${filtered.length} of ${allItems.length} stocks`;
+
+      if (!filtered.length) {
+        tbody.innerHTML = `<tr><td colspan="7" class="px-4 py-8 text-center text-slate-400">No analyzed stocks in this 50–80 filter band. Run a fresh scan to populate.</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = filtered.map(item => {
+        const sc = Number(item.score || 50);
+        const chgColor = item.change_pct >= 0 ? 'text-emerald-400' : 'text-rose-400';
+        const scoreColor = sc >= 70 ? 'text-emerald-400' : (sc >= 60 ? 'text-amber-300' : 'text-slate-300');
+        const barColor = sc >= 70 ? 'bg-emerald-500' : (sc >= 60 ? 'bg-amber-400' : 'bg-indigo-400');
+        const isAi = item.analysis_type === 'AI + Quant';
+        const typeBadge = isAi
+          ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">AI + Quant</span>`
+          : `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-800 text-slate-300">Quant</span>`;
+        const verdictBadge = sc >= 70 ? 'badge-buy' : (sc >= 60 ? 'badge-hold' : 'badge-watch');
+        const detailHtml = isAi
+          ? `<div class="space-y-0.5 text-[11px] max-w-xs">
+               <p class="text-emerald-300/90 truncate" title="${(item.bull_thesis || '').replace(/"/g, '"')}"><strong>Bull (${item.bull_score}):</strong> ${item.bull_thesis || ''}</p>
+               <p class="text-rose-300/90 truncate" title="${(item.bear_risk || '').replace(/"/g, '"')}"><strong>Bear (${item.bear_score}):</strong> ${item.bear_risk || ''}</p>
+             </div>`
+          : `<div class="text-[11px] text-slate-300 max-w-xs">
+               <span>${item.reason || 'Watchlist Setup'}</span>
+               <div class="text-[10px] text-slate-500 mt-0.5">Turn: ₹${item.turnover_cr || 0}Cr • Acc: ${item.accum_ratio || 1}x • Deliv: ${item.delivery_pct || 0}%</div>
+             </div>`;
+
+        return `
+          <tr class="hover:bg-slate-900/50 transition">
+            <td class="px-4 py-3">
+              <div class="font-bold text-white">${item.symbol}</div>
+              <div class="text-[10px] text-slate-400 truncate max-w-[170px]">${item.sector || 'Equity'} • ${item.company_name || ''}</div>
+            </td>
+            <td class="px-4 py-3">
+              <div class="flex items-center gap-2">
+                <span class="font-extrabold text-sm ${scoreColor}">${sc}</span>
+                <span class="text-[10px] px-1.5 py-0.5 rounded ${verdictBadge}">${item.verdict || 'WATCH'}</span>
+              </div>
+              <div class="w-24 h-1.5 bg-slate-800 rounded-full mt-1.5 overflow-hidden">
+                <div class="h-full ${barColor}" style="width: ${Math.min(100, Math.max(10, sc))}%"></div>
+              </div>
+            </td>
+            <td class="px-4 py-3">
+              <div class="flex flex-col gap-1 items-start">
+                ${typeBadge}
+                <span class="text-[10px] text-blue-300 font-medium">${(item.module || 'DELIVERY').replace('_', ' ')}</span>
+              </div>
+            </td>
+            <td class="px-4 py-3">
+              <div class="font-bold text-white">${fmtINR(item.ltp)}</div>
+              <div class="text-[10px] ${chgColor}">${item.change_pct >= 0 ? '+' : ''}${item.change_pct}%</div>
+            </td>
+            <td class="px-4 py-3 text-[11px] text-slate-300">
+              <div>RS <strong class="text-indigo-300">${item.rs_rank || 50}</strong> (${item.rs_21d >= 0 ? '+' : ''}${item.rs_21d || 0}%)</div>
+              <div class="text-[10px] text-slate-400">RSI: ${item.rsi} • Vol: ${item.volume_ratio}x</div>
+            </td>
+            <td class="px-4 py-3 text-[11px]">
+              <div><span class="text-emerald-400">${fmtINR(item.target_price)}</span> / <span class="text-rose-400">${fmtINR(item.stop_loss)}</span></div>
+              <div class="text-[10px] text-slate-400">R:R 1:${item.rr_ratio || 1.5} • ML ${item.ml_win_prob || 50}%</div>
+            </td>
+            <td class="px-4 py-3">${detailHtml}</td>
+          </tr>
         `;
       }).join('');
     }
@@ -603,6 +757,7 @@
 
         const s = appData.summary;
         const p = appData.portfolio;
+        const wCount = (appData.analyzed_50_80 || []).length;
 
         const mBadge = document.getElementById('marketBadge');
         mBadge.textContent = s.market_status.replace(/_/g, ' ');
@@ -610,13 +765,11 @@
           ? 'text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-semibold'
           : 'text-[11px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 font-medium';
 
-        // Last Scan Time + Today's Scan # + Duration
         const scanNumText = s.scan_count_today ? ` • Scan #${s.scan_count_today} today` : '';
         const durText = s.scan_duration_sec ? ` (Took ${fmtDuration(s.scan_duration_sec)})` : '';
         document.getElementById('lastUpdated').textContent = `Last Scan: ${s.ist_time_str}${scanNumText}${durText}`;
 
         if (s.avg_scan_duration_sec && s.avg_scan_duration_sec > 10) {
-          // Add ~25s overhead for GitHub Actions checkout + pip cache
           avgWorkflowDurationSec = Math.max(avgWorkflowDurationSec, Math.round(s.avg_scan_duration_sec + 25));
         }
 
@@ -638,10 +791,11 @@
         document.getElementById('statScanCount').textContent = s.scan_count_today ? `#${s.scan_count_today} today` : '#-';
         document.getElementById('statUniverse').textContent = s.universe_count;
         document.getElementById('statStage1').textContent = s.stage1_passed;
+        document.getElementById('statWatch5080').textContent = wCount;
+        document.getElementById('tab-WATCH_50_80').textContent = `50–80 Analyzed (${wCount})`;
         document.getElementById('statFii').textContent = `₹${s.fii_net_cr} Cr`;
         document.getElementById('statDii').textContent = `₹${s.dii_net_cr} Cr`;
 
-        // India VIX Telemetry
         const vixEl = document.getElementById('statVix');
         if (s.india_vix !== null && s.india_vix !== undefined) {
           const vReg = s.vix_regime || 'NORMAL';
@@ -652,7 +806,6 @@
           vixEl.className = 'text-slate-400';
         }
 
-        // Nifty Trend Telemetry
         const niftyEl = document.getElementById('statNifty');
         if (s.nifty_change_pct !== undefined) {
           const sign = s.nifty_change_pct >= 0 ? '+' : '';
@@ -661,7 +814,6 @@
           niftyEl.className = s.nifty_below_ema20 ? 'text-amber-300 font-semibold' : 'text-emerald-300 font-semibold';
         }
 
-        // Market Breadth Telemetry
         const brEl = document.getElementById('statBreadth');
         if (s.market_breadth_pct !== undefined) {
           const bReg = s.breadth_regime || 'NEUTRAL';
@@ -669,7 +821,6 @@
           brEl.className = bReg === 'STRONG' ? 'text-emerald-400 font-semibold' : (bReg === 'WEAK' ? 'text-rose-400 font-semibold' : 'text-amber-300 font-semibold');
         }
 
-        // AI Live vs Fallback Health Badge
         const aiBadge = document.getElementById('aiHealthBadge');
         if (s.ai_live_calls !== undefined) {
           if (s.ai_live_calls > 0) {
