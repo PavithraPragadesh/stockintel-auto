@@ -23,6 +23,14 @@ DAILY_DRAWDOWN_LIMIT_PCT = -2.5
 NIFTY_CRASH_THRESHOLD_PCT = -1.0
 
 
+def safe_float(val, default: float = 0.0) -> float:
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
 def get_ist_now() -> datetime:
     return datetime.now(IST)
 
@@ -41,13 +49,13 @@ def check_market_status(now_ist: datetime) -> str:
 
 
 def compute_indicators(df: pd.DataFrame) -> dict:
-    close = df["Close"].astype(float)
-    high = df["High"].astype(float)
-    low = df["Low"].astype(float)
-    vol = df["Volume"].astype(float)
+    close = df["Close"].astype(float).ffill().bfill()
+    high = df["High"].astype(float).ffill().bfill()
+    low = df["Low"].astype(float).ffill().bfill()
+    vol = df["Volume"].astype(float).fillna(0.0)
 
-    ltp = float(close.iloc[-1])
-    prev_close = float(close.iloc[-2]) if len(close) >= 2 else ltp
+    ltp = safe_float(close.iloc[-1], 0.0)
+    prev_close = safe_float(close.iloc[-2], ltp) if len(close) >= 2 else ltp
     change_pct = ((ltp - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
 
     delta = close.diff()
@@ -55,32 +63,32 @@ def compute_indicators(df: pd.DataFrame) -> dict:
     loss = (-delta.clip(upper=0)).rolling(14).mean()
     rs = gain / loss.replace(0, np.nan)
     rsi_series = 100 - (100 / (1 + rs))
-    rsi = float(rsi_series.iloc[-1]) if not np.isnan(rsi_series.iloc[-1]) else 50.0
+    rsi = safe_float(rsi_series.iloc[-1], 50.0)
 
-    ema20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
-    ema50 = float(close.ewm(span=50, adjust=False).mean().iloc[-1])
+    ema20 = safe_float(close.ewm(span=20, adjust=False).mean().iloc[-1], ltp)
+    ema50 = safe_float(close.ewm(span=50, adjust=False).mean().iloc[-1], ltp)
 
     ema12 = close.ewm(span=12, adjust=False).mean()
     ema26 = close.ewm(span=26, adjust=False).mean()
     macd = ema12 - ema26
     signal = macd.ewm(span=9, adjust=False).mean()
-    macd_hist = float((macd - signal).iloc[-1])
+    macd_hist = safe_float((macd - signal).iloc[-1], 0.0)
 
     tr = pd.concat([
         high - low,
         (high - close.shift()).abs(),
         (low - close.shift()).abs()
     ], axis=1).max(axis=1)
-    atr = float(tr.rolling(14).mean().iloc[-1])
-    if np.isnan(atr) or atr <= 0:
+    atr = safe_float(tr.rolling(14).mean().iloc[-1], 0.0)
+    if atr <= 0:
         atr = ltp * 0.015
 
-    avg_vol20 = float(vol.tail(20).mean())
-    curr_vol = float(vol.iloc[-1])
+    avg_vol20 = safe_float(vol.tail(20).mean(), 0.0)
+    curr_vol = safe_float(vol.iloc[-1], 0.0)
     vol_ratio = (curr_vol / avg_vol20) if avg_vol20 > 0 else 1.0
 
-    high20 = float(high.tail(20).max())
-    low20 = float(low.tail(20).min())
+    high20 = safe_float(high.tail(20).max(), ltp)
+    low20 = safe_float(low.tail(20).min(), ltp)
     range_pos = ((ltp - low20) / (high20 - low20)) if high20 > low20 else 0.5
 
     return {
@@ -337,16 +345,24 @@ def run_engine():
         if not t.get("sector"):
             t["sector"] = meta_lookup.get(sym, (sym, "Equity"))[1]
 
-        latest_px = round(float(ohlcv_map[sym]["Close"].iloc[-1]), 2) if sym in ohlcv_map else float(t["current_price"])
+        entry_px = safe_float(t.get("entry_price"), 0.0)
+        fallback_px = safe_float(t.get("current_price"), entry_px)
+        if sym in ohlcv_map:
+            valid_closes = ohlcv_map[sym]["Close"].dropna()
+            latest_px = round(safe_float(valid_closes.iloc[-1], fallback_px), 2) if len(valid_closes) > 0 else fallback_px
+        else:
+            latest_px = fallback_px
+
         t["todays_price"] = latest_px
 
         if t["status"] != "OPEN":
+            t["pnl"] = round(safe_float(t.get("pnl"), 0.0), 2)
+            t["pnl_pct"] = round(safe_float(t.get("pnl_pct"), 0.0), 2)
             continue
 
         t["current_price"] = latest_px
-        entry_px = float(t["entry_price"])
-        curr_sl = float(t["stop_loss"])
-        qty = int(t["qty"])
+        curr_sl = safe_float(t.get("stop_loss"), 0.0)
+        qty = int(safe_float(t.get("qty"), 0))
         pnl = round((latest_px - entry_px) * qty, 2)
         pnl_pct = round(((latest_px - entry_px) / entry_px) * 100.0, 2) if entry_px > 0 else 0.0
         t["pnl"] = pnl
@@ -365,7 +381,7 @@ def run_engine():
                 curr_sl = be_sl
                 print(f"[TRAILING SL] {sym} (+{pnl_pct}%): SL locked at breakeven ₹{curr_sl}")
 
-        if latest_px >= float(t["target_price"]):
+        if latest_px >= safe_float(t.get("target_price"), float("inf")):
             t["status"] = "CLOSED"
             t["close_reason"] = "TARGET_HIT"
             t["closed_at"] = ist_str
@@ -475,7 +491,11 @@ def run_engine():
 
     for sym, name, sector in BOND_DEBT_INSTRUMENTS[:2]:
         df = ohlcv_map.get(sym)
-        ltp = round(float(df["Close"].iloc[-1]), 2) if (df is not None and len(df) >= 2) else 1000.05
+        if df is not None and len(df) >= 2:
+            valid_closes = df["Close"].dropna()
+            ltp = round(safe_float(valid_closes.iloc[-1], 1000.05), 2) if len(valid_closes) > 0 else 1000.05
+        else:
+            ltp = 1000.05
         chg = compute_indicators(df)["change_pct"] if (df is not None and len(df) >= 15) else 0.02
         final_signals.append({
             "symbol": sym,
@@ -499,8 +519,8 @@ def run_engine():
             "bear_risk": "Minimal price upside; suited for parking idle cash between equity swings.",
         })
 
-    realized_pnl = round(sum(float(t["pnl"]) for t in trades if t["status"] == "CLOSED"), 2)
-    unrealized_pnl = round(sum(float(t["pnl"]) for t in trades if t["status"] == "OPEN"), 2)
+    realized_pnl = round(sum(safe_float(t.get("pnl")) for t in trades if t["status"] == "CLOSED"), 2)
+    unrealized_pnl = round(sum(safe_float(t.get("pnl")) for t in trades if t["status"] == "OPEN"), 2)
     total_pnl = round(realized_pnl + unrealized_pnl, 2)
     daily_drawdown_pct = (total_pnl / INITIAL_CAPITAL) * 100.0
 
@@ -511,7 +531,7 @@ def run_engine():
         sec_key = str(t.get("sector") or "Equity").strip().upper()
         sector_counts[sec_key] = sector_counts.get(sec_key, 0) + 1
 
-    current_invested = sum(float(t["entry_price"]) * int(t["qty"]) for t in open_trades)
+    current_invested = sum(safe_float(t.get("entry_price")) * int(safe_float(t.get("qty"))) for t in open_trades)
     available_cash_now = (INITIAL_CAPITAL + total_pnl) - current_invested
 
     trades_opened_today = sum(1 for t in trades if str(t.get("opened_at", "")).startswith(today_date_label))
@@ -548,8 +568,12 @@ def run_engine():
                 print(f"[CASH SHIELD] Preserving ₹{MIN_CASH_RESERVE:,.0f} cash reserve (Available: ₹{available_cash_now:,.0f}).")
                 break
 
-            qty = max(1, int(alloc // float(sig["entry_price"])))
-            cost = round(qty * float(sig["entry_price"]), 2)
+            entry_px_sig = safe_float(sig.get("entry_price"), 0.0)
+            if entry_px_sig <= 0:
+                continue
+
+            qty = max(1, int(alloc // entry_px_sig))
+            cost = round(qty * entry_px_sig, 2)
             new_trade = {
                 "trade_id": f"PT-{uuid.uuid4().hex[:6].upper()}",
                 "symbol": sig["symbol"],
@@ -558,9 +582,9 @@ def run_engine():
                 "module": sig["module"],
                 "side": "BUY",
                 "qty": qty,
-                "entry_price": sig["entry_price"],
-                "current_price": sig["entry_price"],
-                "todays_price": sig["entry_price"],
+                "entry_price": entry_px_sig,
+                "current_price": entry_px_sig,
+                "todays_price": entry_px_sig,
                 "target_price": sig["target_price"],
                 "stop_loss": sig["stop_loss"],
                 "pnl": 0.0,
@@ -575,33 +599,33 @@ def run_engine():
             sector_counts[sec_key] = sector_counts.get(sec_key, 0) + 1
             available_cash_now -= cost
             trades_opened_today += 1
-            print(f"[PAPER TRADE] Opened {new_trade['trade_id']} | {sig['symbol']} ({sig['module']}) x {qty} @ ₹{sig['entry_price']}")
+            print(f"[PAPER TRADE] Opened {new_trade['trade_id']} | {sig['symbol']} ({sig['module']}) x {qty} @ ₹{entry_px_sig}")
 
     open_trades = [t for t in trades if t["status"] == "OPEN"]
     closed_trades = [t for t in trades if t["status"] == "CLOSED"]
-    invested_amount = round(sum(float(t["entry_price"]) * int(t["qty"]) for t in open_trades), 2)
-    realized_pnl = round(sum(float(t["pnl"]) for t in closed_trades), 2)
-    unrealized_pnl = round(sum(float(t["pnl"]) for t in open_trades), 2)
+    invested_amount = round(sum(safe_float(t.get("entry_price")) * int(safe_float(t.get("qty"))) for t in open_trades), 2)
+    realized_pnl = round(sum(safe_float(t.get("pnl")) for t in closed_trades), 2)
+    unrealized_pnl = round(sum(safe_float(t.get("pnl")) for t in open_trades), 2)
     total_pnl = round(realized_pnl + unrealized_pnl, 2)
     total_capital = round(INITIAL_CAPITAL + total_pnl, 2)
 
-    wins = sum(1 for t in closed_trades if float(t["pnl"]) > 0)
+    wins = sum(1 for t in closed_trades if safe_float(t.get("pnl")) > 0)
     win_rate = round((wins / len(closed_trades)) * 100.0, 1) if closed_trades else (
-        round(sum(1 for t in open_trades if float(t["pnl"]) >= 0) / len(open_trades) * 100.0, 1) if open_trades else 0.0
+        round(sum(1 for t in open_trades if safe_float(t.get("pnl")) >= 0) / len(open_trades) * 100.0, 1) if open_trades else 0.0
     )
 
-    all_perf = [(t["symbol"], float(t["pnl_pct"]), float(t["pnl"])) for t in trades]
+    all_perf = [(t["symbol"], safe_float(t.get("pnl_pct")), safe_float(t.get("pnl"))) for t in trades]
     if all_perf:
         all_perf.sort(key=lambda x: x[1], reverse=True)
         top_gainer_sym, top_gainer_pct, top_gainer_pnl = all_perf[0]
     elif final_signals:
-        best_sig = max(final_signals, key=lambda x: x["change_pct"])
-        top_gainer_sym, top_gainer_pct, top_gainer_pnl = best_sig["symbol"], best_sig["change_pct"], 0.0
+        best_sig = max(final_signals, key=lambda x: safe_float(x.get("change_pct")))
+        top_gainer_sym, top_gainer_pct, top_gainer_pnl = best_sig["symbol"], safe_float(best_sig.get("change_pct")), 0.0
     else:
         top_gainer_sym, top_gainer_pct, top_gainer_pnl = "-", 0.0, 0.0
 
     avg_sig_score = int(np.mean([s["final_score"] for s in final_signals])) if final_signals else 60
-    pnl_bonus = max(-15, min(20, int((total_pnl / INITIAL_CAPITAL) * 400)))
+    pnl_bonus = max(-15, min(20, int((safe_float(total_pnl) / INITIAL_CAPITAL) * 400)))
     daily_score = max(10, min(100, int(avg_sig_score * 0.75 + (win_rate * 0.25 if closed_trades else 15) + pnl_bonus)))
 
     summary = {
