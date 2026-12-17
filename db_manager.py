@@ -27,6 +27,20 @@ def sanitize_database_url(raw_url: str) -> str:
     return url
 
 
+def parse_ist_label_ts(opened_at: str) -> float:
+    """Parse '15 Dec 2026, 10:48 PM IST' into a sortable Unix timestamp across months/years."""
+    if not opened_at:
+        return 0.0
+    cleaned = str(opened_at).replace(" IST", "").strip()
+    for fmt in ("%d %b %Y, %I:%M %p", "%Y-%m-%d %H:%M:%S", "%d %b %Y"):
+        try:
+            dt = datetime.strptime(cleaned, fmt)
+            return IST.localize(dt).timestamp()
+        except Exception:
+            continue
+    return 0.0
+
+
 class DatabaseManager:
     def __init__(self, raw_url: str = None):
         self.db_url = sanitize_database_url(raw_url or os.getenv("DATABASE_URL", ""))
@@ -99,6 +113,7 @@ class DatabaseManager:
                         trade_id VARCHAR(32) PRIMARY KEY,
                         symbol VARCHAR(32) NOT NULL,
                         company_name VARCHAR(128),
+                        sector VARCHAR(64) DEFAULT 'Equity',
                         module VARCHAR(32) NOT NULL,
                         side VARCHAR(16) DEFAULT 'BUY',
                         qty INT NOT NULL,
@@ -111,9 +126,13 @@ class DatabaseManager:
                         status VARCHAR(16) DEFAULT 'OPEN',
                         close_reason VARCHAR(64),
                         opened_at VARCHAR(64) NOT NULL,
-                        closed_at VARCHAR(64)
+                        closed_at VARCHAR(64),
+                        opened_ts TIMESTAMPTZ DEFAULT NOW()
                     );
                 """)
+                # Non-destructive schema upgrades for existing Neon DBs
+                cur.execute("ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS sector VARCHAR(64) DEFAULT 'Equity';")
+                cur.execute("ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS opened_ts TIMESTAMPTZ DEFAULT NOW();")
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS daily_history (
                         trade_date DATE PRIMARY KEY,
@@ -139,7 +158,6 @@ class DatabaseManager:
             conn.close()
 
     def get_today_scan_count(self, today_date_label: str) -> int:
-        """Return number of scans already recorded today (IST date label, e.g. '17 Dec 2026')."""
         conn = self.get_connection()
         if not conn:
             return 0
@@ -157,27 +175,20 @@ class DatabaseManager:
         finally:
             conn.close()
 
-    def get_total_scan_count(self) -> int:
-        conn = self.get_connection()
-        if not conn:
-            return 0
-        try:
-            with conn.cursor() as cur:
-                cur.execute("SELECT COUNT(*) FROM scan_runs;")
-                row = cur.fetchone()
-                return int(row[0]) if row else 0
-        except Exception:
-            return 0
-        finally:
-            conn.close()
-
     def load_paper_trades(self) -> list:
         conn = self.get_connection()
         if not conn:
             return []
         try:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("SELECT * FROM paper_trades ORDER BY opened_at DESC LIMIT 200;")
+                cur.execute("""
+                    SELECT trade_id, symbol, company_name, sector, module, side, qty,
+                           entry_price, current_price, target_price, stop_loss,
+                           pnl, pnl_pct, status, close_reason, opened_at, closed_at
+                    FROM paper_trades
+                    ORDER BY opened_ts DESC NULLS LAST, trade_id DESC
+                    LIMIT 250;
+                """)
                 rows = cur.fetchall()
                 result = []
                 for r in rows:
@@ -185,7 +196,11 @@ class DatabaseManager:
                     for k in ("entry_price", "current_price", "target_price", "stop_loss", "pnl", "pnl_pct"):
                         if item.get(k) is not None:
                             item[k] = float(item[k])
+                    if not item.get("sector"):
+                        item["sector"] = "Equity"
                     result.append(item)
+                # Sort accurately by parsed IST date (works reliably across Dec 2026 -> Jan 2027)
+                result.sort(key=lambda x: (x.get("status") == "OPEN", parse_ist_label_ts(x.get("opened_at", ""))), reverse=True)
                 return result
         except Exception as exc:
             print(f"[DB WARNING] Failed loading paper trades: {exc}")
@@ -202,13 +217,16 @@ class DatabaseManager:
         try:
             with conn.cursor() as cur:
                 for t in trades:
+                    ts_val = parse_ist_label_ts(t.get("opened_at", ""))
+                    opened_dt = datetime.fromtimestamp(ts_val, tz=IST) if ts_val > 0 else datetime.now(IST)
                     cur.execute("""
                         INSERT INTO paper_trades (
-                            trade_id, symbol, company_name, module, side, qty,
+                            trade_id, symbol, company_name, sector, module, side, qty,
                             entry_price, current_price, target_price, stop_loss,
-                            pnl, pnl_pct, status, close_reason, opened_at, closed_at
-                        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                            pnl, pnl_pct, status, close_reason, opened_at, closed_at, opened_ts
+                        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                         ON CONFLICT (trade_id) DO UPDATE SET
+                            sector = COALESCE(NULLIF(EXCLUDED.sector, 'Equity'), paper_trades.sector, 'Equity'),
                             current_price = EXCLUDED.current_price,
                             stop_loss = EXCLUDED.stop_loss,
                             target_price = EXCLUDED.target_price,
@@ -219,12 +237,12 @@ class DatabaseManager:
                             closed_at = EXCLUDED.closed_at;
                     """, (
                         t["trade_id"], t["symbol"], t.get("company_name", t["symbol"]),
-                        t["module"], t.get("side", "BUY"), int(t["qty"]),
+                        t.get("sector", "Equity"), t["module"], t.get("side", "BUY"), int(t["qty"]),
                         float(t["entry_price"]), float(t["current_price"]),
                         float(t["target_price"]), float(t["stop_loss"]),
                         float(t["pnl"]), float(t["pnl_pct"]),
                         t["status"], t.get("close_reason"),
-                        t["opened_at"], t.get("closed_at")
+                        t["opened_at"], t.get("closed_at"), opened_dt
                     ))
             conn.commit()
         except Exception as exc:
