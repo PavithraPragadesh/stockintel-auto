@@ -25,8 +25,8 @@ MAX_TRADES_PER_SECTOR = 2
 MIN_CASH_RESERVE = 30000.0
 DAILY_DRAWDOWN_LIMIT_PCT = -2.5
 NIFTY_CRASH_THRESHOLD_PCT = -1.0
-MIN_TURNOVER_CR = 5.0
-MIN_RR_RATIO = 1.75
+MIN_TURNOVER_CR = 3.0
+MIN_RR_RATIO = 1.5
 
 NEWS_RED_FLAGS = (
     "sebi ban", "fraud", "scam", "ed raid", "cbi ", "insolvency", "nclt",
@@ -61,10 +61,6 @@ def check_market_status(now_ist: datetime) -> str:
 
 
 def get_india_vix_regime() -> tuple:
-    """
-    Fetch India VIX once at scan start.
-    Returns: (vix_val, vix_regime, allow_new_buys, size_multiplier)
-    """
     try:
         vix_df = yf.download("^INDIAVIX", period="5d", progress=False)
         if vix_df is None or vix_df.empty:
@@ -100,13 +96,11 @@ def compute_indicators(df: pd.DataFrame) -> dict:
     prev_close = safe_float(close.iloc[-2], ltp) if n >= 2 else ltp
     change_pct = ((ltp - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
 
-    # Multi-horizon returns for Relative Strength (RS vs Nifty)
     c_21 = safe_float(close.iloc[-22], prev_close) if n >= 22 else safe_float(close.iloc[0], ltp)
     c_63 = safe_float(close.iloc[-64], c_21) if n >= 64 else safe_float(close.iloc[0], ltp)
     ret_21d = ((ltp - c_21) / c_21 * 100.0) if c_21 > 0 else 0.0
     ret_63d = ((ltp - c_63) / c_63 * 100.0) if c_63 > 0 else 0.0
 
-    # Wilder-style EMA RSI (14)
     delta = close.diff()
     gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
@@ -121,7 +115,6 @@ def compute_indicators(df: pd.DataFrame) -> dict:
     above_ema200 = ltp >= ema200
     dist_ema20_pct = ((ltp - ema20) / ema20 * 100.0) if ema20 > 0 else 0.0
 
-    # 52-week / 252-day high & low (Minervini Stage-2 structure)
     high_52w = safe_float(high.tail(252).max(), ltp)
     low_52w = safe_float(low.tail(252).min(), ltp)
     pct_from_52w_high = ((ltp - high_52w) / high_52w * 100.0) if high_52w > 0 else 0.0
@@ -147,7 +140,6 @@ def compute_indicators(df: pd.DataFrame) -> dict:
     curr_vol = safe_float(vol.iloc[-1], 0.0)
     vol_ratio = (curr_vol / avg_vol20) if avg_vol20 > 0 else 1.0
 
-    # Institutional Accumulation vs Distribution Footprint (last 15 sessions)
     recent_chg = close.diff().tail(15)
     recent_vol = vol.tail(15)
     up_vols = recent_vol[recent_chg > 0]
@@ -161,10 +153,8 @@ def compute_indicators(df: pd.DataFrame) -> dict:
     else:
         accum_ratio = 1.0
 
-    # Liquidity: 20-day average daily turnover in Rs Crores (zero extra API calls)
     avg_turnover_cr = safe_float((close.tail(20) * vol.tail(20)).mean() / 1e7, 0.0)
 
-    # 5-day volume-weighted typical price (institutional swing VWAP proxy)
     tp = (high + low + close) / 3.0
     vol5 = vol.tail(5)
     vol5_sum = safe_float(vol5.sum(), 0.0)
@@ -174,7 +164,6 @@ def compute_indicators(df: pd.DataFrame) -> dict:
     low20 = safe_float(low.tail(20).min(), ltp)
     range_pos = ((ltp - low20) / (high20 - low20)) if high20 > low20 else 0.5
 
-    # Candle close strength: where did price close inside today's high-low range? (0=low, 1=high)
     day_h = safe_float(high.iloc[-1], ltp)
     day_l = safe_float(low.iloc[-1], ltp)
     close_strength = ((ltp - day_l) / (day_h - day_l)) if day_h > day_l else 0.5
@@ -208,11 +197,6 @@ def compute_indicators(df: pd.DataFrame) -> dict:
 
 
 def fetch_intraday_15m_timing(symbols: list) -> dict:
-    """
-    Veteran Pillar #4: Single fast batch 15m check on shortlisted stocks ONLY.
-    Verifies real intraday VWAP hold + no sharp fade from today's high.
-    Returns: {symbol: {"passed": bool, "status": str, "vwap_15m": float, "fade_from_high_pct": float}}
-    """
     results = {}
     if not symbols:
         return results
@@ -233,14 +217,19 @@ def fetch_intraday_15m_timing(symbols: list) -> dict:
         for ticker in ns_tickers:
             sym = ticker.replace(".NS", "")
             try:
-                sub = raw if len(ns_tickers) == 1 else (raw[ticker] if ticker in raw.columns.get_level_values(0) else None)
+                if len(ns_tickers) == 1:
+                    sub = raw[ticker] if (isinstance(raw.columns, pd.MultiIndex) and ticker in raw.columns.get_level_values(0)) else raw
+                else:
+                    sub = raw[ticker] if (isinstance(raw.columns, pd.MultiIndex) and ticker in raw.columns.get_level_values(0)) else None
                 if sub is None or sub.empty:
                     continue
+                if isinstance(sub.columns, pd.MultiIndex):
+                    sub = sub.copy()
+                    sub.columns = sub.columns.get_level_values(0)
                 sub = sub.dropna(subset=["Close"])
                 if len(sub) < 4:
                     continue
 
-                # Isolate the latest trading session's 15m candles
                 latest_day = sub.index[-1].date()
                 day_df = sub[sub.index.date == latest_day]
                 if len(day_df) < 2:
@@ -258,10 +247,9 @@ def fetch_intraday_15m_timing(symbols: list) -> dict:
                 vwap_15m = safe_float((tp * v).sum() / v_sum, last_px) if v_sum > 0 else safe_float(c.mean(), last_px)
 
                 fade_pct = ((day_high - last_px) / day_high * 100.0) if day_high > 0 else 0.0
-                above_vwap = last_px >= (vwap_15m * 0.997)
-                not_fading = fade_pct <= 1.8
+                above_vwap = last_px >= (vwap_15m * 0.996)
+                not_fading = fade_pct <= 2.2
 
-                # Check last 3 candles are not consecutively dumping
                 recent_c = c.tail(4).values
                 hard_dump = len(recent_c) >= 4 and (recent_c[-1] < recent_c[-2] < recent_c[-3] < recent_c[-4])
 
@@ -289,10 +277,6 @@ def fetch_intraday_15m_timing(symbols: list) -> dict:
 
 
 def fetch_google_news_headlines(symbol: str, company_name: str = "", max_items: int = 3) -> tuple:
-    """
-    Veteran Pillar #5: Free Google News India RSS headlines for shortlisted stocks.
-    Returns: (headlines: list[str], red_flags: list[str])
-    """
     clean_co = re.sub(r"\b(Ltd\.?|Limited|India|Industries|Corporation|Corp\.?)\b", "", company_name or "", flags=re.I).strip()
     query_term = f'"{symbol}" OR "{clean_co}" NSE stock' if clean_co and len(clean_co) >= 4 else f'"{symbol}" NSE stock'
     url = f"https://news.google.com/rss/search?q={urllib.parse.quote(query_term)}&hl=en-IN&gl=IN&ceid=IN:en"
@@ -302,7 +286,7 @@ def fetch_google_news_headlines(symbol: str, company_name: str = "", max_items: 
     try:
         resp = requests.get(
             url,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; StockIntelBot/4.3)"},
+            headers={"User-Agent": "Mozilla/5.0 (compatible; StockIntelBot/4.4)"},
             timeout=5,
         )
         if resp.status_code != 200 or not resp.text:
@@ -315,7 +299,6 @@ def fetch_google_news_headlines(symbol: str, company_name: str = "", max_items: 
             if title_el is None or not title_el.text:
                 continue
             title = html.unescape(title_el.text).strip()
-            # Strip trailing " - Source Name" if too long
             title = re.sub(r"\s+-\s+[^-]{2,35}$", "", title).strip()[:120]
             pub_short = ""
             if pub_el is not None and pub_el.text:
@@ -335,20 +318,12 @@ def fetch_google_news_headlines(symbol: str, company_name: str = "", max_items: 
 
 
 def check_fundamentals_and_earnings(symbol: str, known_sector: str = "Equity") -> tuple:
-    """
-    Veteran Pillar #6: Run ONLY on shortlisted stocks.
-    Checks:
-      1. Result / Earnings date within 0-2 days -> avoid gap-down risk
-      2. Quality & Valuation Gate (ROE >= 15%, D/E <= 100% for non-financials, Qtr Growth > 0, no extreme bubble P/E)
-    Returns: (passed: bool, note: str, detected_sector: str, metrics: dict)
-    """
-    metrics = {"roe_pct": None, "pe_ratio": None, "debt_eq": None, "op_margin_pct": None}
+    metrics = {"roe_pct": None, "pe_ratio": None, "debt_eq": None, "fund_passed": 0, "fund_total": 0}
     try:
         ticker = yf.Ticker(f"{symbol}.NS")
         info = ticker.info or {}
         sector = info.get("sector") or known_sector or "Equity"
 
-        # 1. Result / Earnings Date Check
         try:
             cal = ticker.calendar
             earnings_dates = []
@@ -380,16 +355,12 @@ def check_fundamentals_and_earnings(symbol: str, known_sector: str = "Equity") -
         if roe is not None and math.isfinite(safe_float(roe, float("nan"))):
             metrics["roe_pct"] = round(float(roe) * 100.0, 1)
             checks_run += 1
-            if float(roe) >= 0.15:
+            if float(roe) >= 0.14:
                 checks_passed += 1
 
         pe = info.get("trailingPE") or info.get("forwardPE")
         if pe is not None and math.isfinite(safe_float(pe, float("nan"))) and float(pe) > 0:
             metrics["pe_ratio"] = round(float(pe), 1)
-
-        op_m = info.get("operatingMargins")
-        if op_m is not None and math.isfinite(safe_float(op_m, float("nan"))):
-            metrics["op_margin_pct"] = round(float(op_m) * 100.0, 1)
 
         is_financial = "FINANCIAL" in str(sector).upper() or "BANK" in str(sector).upper()
         if not is_financial:
@@ -397,7 +368,7 @@ def check_fundamentals_and_earnings(symbol: str, known_sector: str = "Equity") -
             if d_e is not None and math.isfinite(safe_float(d_e, float("nan"))):
                 metrics["debt_eq"] = round(float(d_e) / 100.0, 2)
                 checks_run += 1
-                if float(d_e) <= 100.0:
+                if float(d_e) <= 120.0:
                     checks_passed += 1
 
         rev_g = info.get("revenueGrowth")
@@ -411,38 +382,131 @@ def check_fundamentals_and_earnings(symbol: str, known_sector: str = "Equity") -
                 checks_passed += 1
                 growth_ok = True
 
-        # Reject extreme bubble valuation with zero/negative growth
-        if metrics["pe_ratio"] is not None and metrics["pe_ratio"] > 95 and (has_earn and not growth_ok):
+        metrics["fund_passed"] = checks_passed
+        metrics["fund_total"] = checks_run
+
+        if metrics["pe_ratio"] is not None and metrics["pe_ratio"] > 105 and (has_earn and not growth_ok):
             return False, f"Bubble P/E ({metrics['pe_ratio']})", sector, metrics
 
-        if checks_run >= 2 and checks_passed < 2:
-            return False, f"Weak Fund ({checks_passed}/{checks_run})", sector, metrics
+        if checks_run >= 3 and checks_passed == 0:
+            return False, "Weak Fund (0/3)", sector, metrics
 
         pe_tag = f" • P/E {metrics['pe_ratio']}" if metrics["pe_ratio"] else ""
         note = f"Fund {checks_passed}/{checks_run}{pe_tag}" if checks_run > 0 else f"Fund N/A{pe_tag}"
         return True, note, sector, metrics
     except Exception as exc:
         print(f"[QUALITY INFO] Skipped fundamental check for {symbol}: {exc}")
-        return True, "Fund Skipped", known_sector, metrics
+        return True, "Fund N/A", known_sector, metrics
+
+
+def score_stage1_setup(ind: dict, rs_rank: int, rs_21d: float, deliv_pct: float, real_deliv: bool, module: str) -> int:
+    score = 35.0
+    if ind["ltp"] > ind["ema20"]:
+        score += 8
+    if ind["ema20"] > ind["ema50"]:
+        score += 7
+    if ind["above_ema200"]:
+        score += 7
+    elif module == "DELIVERY":
+        score -= 6
+
+    if rs_rank >= 85:
+        score += 14
+    elif rs_rank >= 70:
+        score += 10
+    elif rs_rank >= 55:
+        score += 5
+    elif rs_rank < 40:
+        score -= 8
+    if rs_21d > 2.0:
+        score += 4
+    elif rs_21d < -2.0:
+        score -= 5
+
+    if 50 <= ind["rsi"] <= 66:
+        score += 8
+    elif 45 <= ind["rsi"] <= 72:
+        score += 4
+    elif ind["rsi"] > 76:
+        score -= 10
+    if ind["macd_hist"] > 0:
+        score += 4
+
+    if ind["vol_ratio"] >= 1.6:
+        score += 8
+    elif ind["vol_ratio"] >= 1.15:
+        score += 5
+    elif ind["vol_ratio"] < 0.75:
+        score -= 4
+
+    if ind["accum_ratio"] >= 1.25:
+        score += 7
+    elif ind["accum_ratio"] >= 1.0:
+        score += 3
+    elif ind["accum_ratio"] < 0.85:
+        score -= 6
+
+    if ind["ltp"] >= ind["vwap5"]:
+        score += 4
+    if ind["close_strength"] >= 0.65:
+        score += 4
+    elif ind["close_strength"] < 0.35:
+        score -= 6
+    if ind["pct_from_52w_high"] >= -18.0:
+        score += 2
+    if real_deliv and deliv_pct >= 48.0:
+        score += 4
+
+    if ind["dist_ema20_pct"] > 6.5:
+        score -= 10
+    elif ind["dist_ema20_pct"] > 4.5:
+        score -= 4
+    if ind["change_pct"] > 5.0:
+        score -= 8
+
+    return max(10, min(98, int(round(score))))
+
+
+def build_quant_reason(ind: dict, rs_rank: int) -> str:
+    reasons = []
+    if ind["ltp"] <= ind["ema20"]:
+        reasons.append("Below EMA20")
+    elif not ind["above_ema200"]:
+        reasons.append("Below EMA200")
+    if ind["vol_ratio"] < 1.1:
+        reasons.append(f"Quiet Vol ({ind['vol_ratio']}x)")
+    if ind["dist_ema20_pct"] > 5.0:
+        reasons.append("Slightly Extended")
+    if ind["rsi"] > 68:
+        reasons.append(f"High RSI ({ind['rsi']})")
+    elif ind["rsi"] < 46:
+        reasons.append(f"Base/Dip RSI ({ind['rsi']})")
+    if ind["accum_ratio"] < 0.95:
+        reasons.append("Mixed Volume Flow")
+    if rs_rank >= 75 and not reasons:
+        reasons.append("Strong RS Watchlist")
+    elif not reasons:
+        reasons.append("Developing Uptrend")
+    return " • ".join(reasons[:2])
 
 
 def ml_win_probability(ind: dict, delivery_pct: float, rs_rank: int, real_delivery: bool = False) -> float:
-    z = -0.65
+    z = -0.60
     if ind["ltp"] > ind["ema20"]:
         z += 0.35
     if ind["ema20"] > ind["ema50"]:
         z += 0.30
     if ind["above_ema200"]:
-        z += 0.30
+        z += 0.25
     if ind["ltp"] >= ind["vwap5"]:
         z += 0.20
-    if 48 <= ind["rsi"] <= 64:
+    if 48 <= ind["rsi"] <= 66:
         z += 0.35
-    elif ind["rsi"] > 72:
+    elif ind["rsi"] > 74:
         z -= 0.55
     if ind["macd_hist"] > 0:
         z += 0.25
-    if ind["vol_ratio"] >= 1.35:
+    if ind["vol_ratio"] >= 1.3:
         z += 0.30
     if ind["accum_ratio"] >= 1.15:
         z += 0.30
@@ -450,21 +514,158 @@ def ml_win_probability(ind: dict, delivery_pct: float, rs_rank: int, real_delive
         z -= 0.30
     if rs_rank >= 80:
         z += 0.45
-    elif rs_rank >= 65:
+    elif rs_rank >= 60:
         z += 0.25
     elif rs_rank < 45:
-        z -= 0.40
+        z -= 0.35
     if ind["close_strength"] >= 0.65:
         z += 0.20
-    if ind["dist_ema20_pct"] > 4.0:
+    if ind["dist_ema20_pct"] > 5.5:
         z -= 0.35
-    if ind["range_pos"] > 0.90:
-        z -= 0.30
     if real_delivery and delivery_pct >= 50.0:
         z += 0.30
 
     prob = 1.0 / (1.0 + math.exp(-z))
     return round(min(max(prob * 100.0, 35.0), 91.0), 1)
+
+
+def compute_dynamic_etf_signal(sym: str, name: str, sector: str, ind: dict, vix_val) -> dict:
+    ltp = ind["ltp"]
+    rsi = ind["rsi"]
+    bull = 66
+    bear = 28
+
+    if rsi < 42:
+        bull += 14
+        bear -= 4
+        thesis = f"Oversold SIP dip zone (RSI {rsi}); strong long-term index compounding entry."
+    elif rsi <= 55:
+        bull += 9
+        thesis = f"Healthy accumulation zone (RSI {rsi}, {ind['pct_from_52w_high']}% from 52W high) for monthly SIP."
+    elif rsi <= 68:
+        bull += 4
+        bear += 5
+        thesis = f"Steady uptrend (above EMA20 ₹{ind['ema20']}); continue staggered SIP without lump-sum chasing."
+    else:
+        bull -= 4
+        bear += 14
+        thesis = f"Stretched near highs (RSI {rsi}); stick to small SIP tranches instead of lump-sum."
+
+    if ind["above_ema200"]:
+        bull += 5
+    else:
+        bear += 8
+
+    if vix_val and vix_val > 18:
+        bear += 7
+        risk = f"Elevated India VIX ({vix_val}) signals short-term index volatility; stagger SIP entries."
+    else:
+        risk = f"Broad Nifty drawdown risk if global cues weaken (current 21D return {ind['ret_21d']:+.1f}%)."
+
+    bull = max(45, min(92, int(bull)))
+    bear = max(16, min(65, int(bear)))
+    ml_prob = round(min(88.0, max(58.0, 74.0 + (52.0 - rsi) * 0.35)), 1)
+    final_score = max(45, min(92, int(round(bull * 0.45 + (100 - bear) * 0.30 + ml_prob * 0.25))))
+    verdict = "STRONG BUY" if final_score >= 78 else ("BUY" if final_score >= 66 else "HOLD")
+
+    return {
+        "symbol": sym,
+        "company_name": name,
+        "sector": sector,
+        "module": "SIP_MF",
+        "ltp": ltp,
+        "change_pct": ind["change_pct"],
+        "delivery_pct": 85.0,
+        "rsi": rsi,
+        "volume_ratio": ind["vol_ratio"],
+        "accum_ratio": ind["accum_ratio"],
+        "rs_rank": 50,
+        "rr_ratio": 2.0,
+        "turnover_cr": ind["avg_turnover_cr"],
+        "quality_note": "Index ETF",
+        "intraday_timing": "SIP Core",
+        "intraday_timing_passed": True,
+        "news_headlines": [],
+        "ml_win_prob": ml_prob,
+        "bull_score": bull,
+        "bear_score": bear,
+        "final_score": final_score,
+        "verdict": verdict,
+        "entry_price": ltp,
+        "target_price": round(ltp * 1.12, 2),
+        "stop_loss": round(ltp * 0.94, 2),
+        "bull_thesis": thesis,
+        "bear_risk": risk,
+        "ai_verified": True,
+    }
+
+
+def compute_dynamic_bond_signal(sym: str, name: str, sector: str, df, vix_val, breadth_regime: str) -> dict:
+    if df is not None and len(df) >= 15:
+        ind = compute_indicators(df)
+        ltp = ind["ltp"]
+        chg = ind["change_pct"]
+        rsi = ind["rsi"]
+    elif df is not None and len(df) >= 2:
+        valid_closes = df["Close"].dropna()
+        ltp = round(safe_float(valid_closes.iloc[-1], 1000.05), 2) if len(valid_closes) > 0 else 1000.05
+        chg = 0.02
+        rsi = 50.0
+    else:
+        ltp = 1000.05
+        chg = 0.02
+        rsi = 50.0
+
+    bull = 72
+    bear = 22
+    if vix_val and vix_val >= 16:
+        bull += 10
+        bear -= 4
+    if breadth_regime == "WEAK":
+        bull += 8
+    elif breadth_regime == "STRONG":
+        bull -= 4
+        bear += 4
+    if "LTGILT" in sym:
+        bear += 5 if rsi > 60 else 0
+        bull += 4 if rsi < 48 else 0
+
+    bull = max(55, min(92, int(bull)))
+    bear = max(12, min(45, int(bear)))
+    ml_prob = 86.0 if "LIQUID" in sym else 80.0
+    final_score = max(58, min(92, int(round(bull * 0.45 + (100 - bear) * 0.30 + ml_prob * 0.25))))
+    verdict = "BUY" if final_score >= 66 else "HOLD"
+
+    return {
+        "symbol": sym,
+        "company_name": name,
+        "sector": sector,
+        "module": "BOND_DEBT",
+        "ltp": ltp,
+        "change_pct": chg,
+        "delivery_pct": 99.0,
+        "rsi": rsi,
+        "volume_ratio": 1.0,
+        "accum_ratio": 1.0,
+        "rs_rank": 50,
+        "rr_ratio": 4.5,
+        "turnover_cr": 0.0,
+        "quality_note": "Sovereign Debt",
+        "intraday_timing": "Hold 1M+",
+        "intraday_timing_passed": True,
+        "news_headlines": [],
+        "ml_win_prob": ml_prob,
+        "bull_score": bull,
+        "bear_score": bear,
+        "final_score": final_score,
+        "verdict": verdict,
+        "entry_price": ltp,
+        "target_price": round(ltp * 1.068, 2),
+        "stop_loss": round(ltp * 0.985, 2),
+        "bull_thesis": f"Sovereign T-Bill/G-Sec capital shield (~6.8% annualized yield); useful when breadth is {breadth_regime}.",
+        "bear_risk": "Designed for 1M+ idle cash parking, not short-term trading gains.",
+        "ai_verified": True,
+    }
 
 
 def extract_json_object(text: str) -> dict:
@@ -498,31 +699,36 @@ class MultiAgentDebateEngine:
     def _call_groq(self, prompt: str) -> dict:
         if not self.groq_key:
             return {}
-        try:
-            resp = requests.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {self.groq_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": "llama-3.3-70b-versatile",
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.2,
-                    "max_tokens": 350,
-                    "response_format": {"type": "json_object"},
-                },
-                timeout=15,
-            )
-            if resp.status_code == 200:
-                content = resp.json()["choices"][0]["message"]["content"]
-                parsed = extract_json_object(content)
-                if parsed:
-                    return parsed
-            else:
-                print(f"[AI WARNING] Groq HTTP {resp.status_code}: {resp.text[:160]}")
-        except Exception as exc:
-            print(f"[AI WARNING] Groq call failed: {exc}")
+        for attempt in range(2):
+            try:
+                resp = requests.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {self.groq_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": "llama-3.3-70b-versatile",
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0.25,
+                        "max_tokens": 450,
+                        "response_format": {"type": "json_object"},
+                    },
+                    timeout=18,
+                )
+                if resp.status_code == 200:
+                    content = resp.json()["choices"][0]["message"]["content"]
+                    parsed = extract_json_object(content)
+                    if parsed:
+                        return parsed
+                elif resp.status_code == 429 and attempt == 0:
+                    time.sleep(3.0)
+                    continue
+                else:
+                    print(f"[AI WARNING] Groq HTTP {resp.status_code}: {resp.text[:160]}")
+            except Exception as exc:
+                print(f"[AI WARNING] Groq call failed: {exc}")
+            break
         return {}
 
     def _call_gemini(self, prompt: str) -> dict:
@@ -532,7 +738,7 @@ class MultiAgentDebateEngine:
             (
                 "gemini-2.5-flash",
                 {
-                    "temperature": 0.2,
+                    "temperature": 0.25,
                     "maxOutputTokens": 1024,
                     "responseMimeType": "application/json",
                     "thinkingConfig": {"thinkingBudget": 0},
@@ -541,35 +747,41 @@ class MultiAgentDebateEngine:
             (
                 "gemini-2.0-flash",
                 {
-                    "temperature": 0.2,
-                    "maxOutputTokens": 600,
+                    "temperature": 0.25,
+                    "maxOutputTokens": 700,
                     "responseMimeType": "application/json",
                 },
             ),
         ]
         for model, gen_cfg in model_configs:
-            try:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={self.gemini_key}"
-                resp = requests.post(
-                    url,
-                    headers={"Content-Type": "application/json"},
-                    json={
-                        "contents": [{"parts": [{"text": prompt}]}],
-                        "generationConfig": gen_cfg,
-                    },
-                    timeout=20,
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-                    text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
-                    parsed = extract_json_object(text)
-                    if parsed:
-                        return parsed
-                else:
-                    print(f"[AI WARNING] Gemini ({model}) HTTP {resp.status_code}: {resp.text[:180]}")
-            except Exception as exc:
-                print(f"[AI WARNING] Gemini ({model}) call failed: {exc}")
+            for attempt in range(2):
+                try:
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={self.gemini_key}"
+                    resp = requests.post(
+                        url,
+                        headers={"Content-Type": "application/json"},
+                        json={
+                            "contents": [{"parts": [{"text": prompt}]}],
+                            "generationConfig": gen_cfg,
+                        },
+                        timeout=22,
+                    )
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                        text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+                        parsed = extract_json_object(text)
+                        if parsed:
+                            return parsed
+                    elif resp.status_code == 429 and attempt == 0:
+                        print(f"[AI INFO] Gemini ({model}) 429 rate-limit; cooling 4s before retry...")
+                        time.sleep(4.0)
+                        continue
+                    else:
+                        print(f"[AI WARNING] Gemini ({model}) HTTP {resp.status_code}: {resp.text[:180]}")
+                except Exception as exc:
+                    print(f"[AI WARNING] Gemini ({model}) call failed: {exc}")
+                break
         return {}
 
     def evaluate_candidate(self, candidate: dict, market_ctx: dict) -> dict:
@@ -590,6 +802,7 @@ class MultiAgentDebateEngine:
         accum = candidate.get("accum_ratio", 1.0)
         rr = candidate.get("rr_ratio", 1.8)
         timing_15m = candidate.get("intraday_timing", "N/A")
+        q_score = candidate.get("quant_score", 65)
         headlines = candidate.get("news_headlines", [])
         red_flags = candidate.get("news_red_flags", [])
 
@@ -598,7 +811,7 @@ class MultiAgentDebateEngine:
 
         context_str = (
             f"{sym} ({mod}, {candidate.get('sector', 'Equity')}): LTP=Rs.{ltp}, DayChg={chg:+.2f}%, "
-            f"RSI={rsi}, RS_Rank={rs_rank}/99 (1M Alpha vs Nifty={rs_21d:+.1f}%), "
+            f"RSI={rsi}, QuantScore={q_score}/100, RS_Rank={rs_rank}/99 (1M Alpha vs Nifty={rs_21d:+.1f}%), "
             f"AboveEMA200={candidate.get('above_ema200', True)}, AccumRatio={accum}x, "
             f"DistEMA20={dist_ema:+.2f}%, 20DRangePos={range_pos:.2f}, VolRatio={vol_r}x, "
             f"Turnover=Rs.{turnover_cr}Cr, Delivery={deliv}%, R:R=1:{rr}, "
@@ -608,26 +821,49 @@ class MultiAgentDebateEngine:
             f"RecentNews=[{news_str}]. NewsRedFlags=[{flag_str}]"
         )
 
-        bull_prompt = (
-            f"You are a 35-year veteran Indian institutional Fund Manager (Bull Desk). "
-            f"Evaluate true leadership (RS Rank, Accumulation, Fundamentals, Catalysts) and avoid hype or chasing. "
-            f"Analyze: {context_str}. "
-            f'Return ONLY JSON: {{"bull_score": <int 40-92>, "bull_thesis": "<concise 18-word institutional thesis>"}}'
-        )
-        bear_prompt = (
-            f"You are a 35-year veteran Institutional Risk Officer (Bear Desk). "
-            f"Hunt for fake breakouts, bad news, resistance traps, poor 15m timing, weak breadth, or stretched valuation. "
-            f"If NewsRedFlags are present or 15mTiming failed, assign high bear_score (>=65). Critique: {context_str}. "
-            f'Return ONLY JSON: {{"bear_score": <int 25-90>, "bear_risk": "<concise 18-word specific risk>"}}'
-        )
+        bull_res = {}
+        bear_res = {}
 
-        bull_res = self._call_groq(bull_prompt) if self.groq_key else {}
-        if not bull_res and self.gemini_key:
-            bull_res = self._call_gemini(bull_prompt)
-
-        bear_res = self._call_gemini(bear_prompt) if self.gemini_key else {}
-        if not bear_res and self.groq_key:
-            bear_res = self._call_groq(bear_prompt)
+        # Stock-market-native dual-desk persona (tape-reader + risk-first mindset)
+        if self.groq_key and self.gemini_key:
+            bull_prompt = (
+                f"You live and breathe the Indian NSE tape—no textbook fluff, no hype. "
+                f"Hunt ONLY for real smart-money footing: rising volume on up-days (AccumRatio), "
+                f"outperformance vs Nifty (RS_Rank), clean delivery, healthy pullback/breakout structure, "
+                f"solid fundamentals, and fresh catalysts. Treat weak breadth or chasing (>3.5% up / near 20D high) "
+                f"skeptically; reserve 80+ ONLY for rare high-conviction leaders. "
+                f"Analyze: {context_str}. "
+                f'Return ONLY JSON: {{"bull_score": <int 35-92>, "bull_thesis": "<crisp 18-word market-truth reason>"}}'
+            )
+            bear_prompt = (
+                f"You are a cynical, battle-scarred NSE risk desk trader who assumes every breakout is a trap "
+                f"until proven otherwise. Look for operator distribution, sell-on-news, retail FOMO chasing, "
+                f"weak volume behind green candles, 15m fade/VWAP loss, resistance ceilings, fragile market breadth, "
+                f"stretched valuation, or bad headlines. If NewsRedFlags exist or 15mTiming failed, assign bear_score >= 65. "
+                f"First job: protect capital. Critique: {context_str}. "
+                f'Return ONLY JSON: {{"bear_score": <int 22-92>, "bear_risk": "<crisp 18-word trap/downside risk>"}}'
+            )
+            bull_res = self._call_groq(bull_prompt) or self._call_gemini(bull_prompt)
+            bear_res = self._call_gemini(bear_prompt) or self._call_groq(bear_prompt)
+        elif self.gemini_key or self.groq_key:
+            combined_prompt = (
+                f"Think like a battle-scarred Indian NSE desk that lives and breathes price-volume action—zero hype, "
+                f"zero textbook talk. Score TWO opposing views honestly:\n"
+                f"1) Conviction Desk (bull_score 35-92): Reward real smart-money footing (RS_Rank alpha vs Nifty, "
+                f"AccumRatio > 1.15, volume-backed moves, clean delivery, strong fundamentals). Do NOT inflate average setups; "
+                f"reserve 80+ strictly for rare, clean risk-reward leaders.\n"
+                f"2) Trap & Survival Desk (bear_score 22-92): Assume a breakout is a retail trap until proven otherwise. "
+                f"Flag FOMO chasing, operator distribution, sell-on-news, resistance ceilings, 15m VWAP failure, weak breadth, "
+                f"or stretched P/E. If NewsRedFlags exist or 15mTiming failed, set bear_score >= 65.\n"
+                f"Data: {context_str}\n"
+                f'Return ONLY JSON: {{"bull_score": <int 35-92>, "bull_thesis": "<crisp 18-word market-truth reason>", '
+                f'"bear_score": <int 22-92>, "bear_risk": "<crisp 18-word trap/downside risk>"}}'
+            )
+            combined = self._call_gemini(combined_prompt) if self.gemini_key else self._call_groq(combined_prompt)
+            if combined:
+                bull_res = combined
+                bear_res = combined
+            time.sleep(1.1)  # Respect free-tier RPM cleanly
 
         used_live_ai = bool(bull_res) or bool(bear_res)
         if used_live_ai:
@@ -635,30 +871,29 @@ class MultiAgentDebateEngine:
         else:
             self.fallback_calls += 1
 
-        default_bull = min(78, max(50, int(ml_p - 2)))
-        default_bear = max(38, min(78, int(105 - ml_p + (10 if rsi > 66 else 0) + (12 if red_flags else 0))))
+        default_bull = min(78, max(45, int(q_score * 0.6 + ml_p * 0.35)))
+        default_bear = max(32, min(78, int(105 - q_score * 0.8 + (10 if rsi > 68 else 0) + (12 if red_flags else 0))))
 
         bull_score = max(35, min(95, int(safe_float(bull_res.get("bull_score"), default_bull))))
         bear_score = max(20, min(92, int(safe_float(bear_res.get("bear_score"), default_bear))))
 
-        # Hard institutional penalty for news red flags or failed 15m entry timing
         if red_flags:
             bear_score = max(bear_score, 72)
         if candidate.get("intraday_timing_passed") is False:
-            bear_score = max(bear_score, 55)
+            bear_score = max(bear_score, 54)
 
         bull_thesis = str(bull_res.get(
             "bull_thesis",
-            f"RS {rs_rank} leader with {accum}x accumulation, {vol_r}x volume, ₹{turnover_cr}Cr turnover ({qual})."
+            f"RS {rs_rank} setup (Quant {q_score}) with {accum}x accumulation, {vol_r}x volume ({qual})."
         ))[:175]
         bear_risk = str(bear_res.get(
             "bear_risk",
             f"Watch 20D resistance ({int(range_pos*100)}% range), 15m timing ({timing_15m}), and RSI {rsi}."
         ))[:175]
 
-        final_score = int(round((bull_score * 0.42) + ((100 - bear_score) * 0.33) + (ml_p * 0.25)))
+        final_score = int(round((bull_score * 0.40) + ((100 - bear_score) * 0.30) + (q_score * 0.15) + (ml_p * 0.15)))
         if not used_live_ai:
-            final_score = min(final_score, 75)  # Require live AI confirmation for STRONG BUY
+            final_score = min(final_score, 75)
         if red_flags:
             final_score = min(final_score, 50)
         final_score = max(1, min(99, final_score))
@@ -713,7 +948,7 @@ def run_engine():
     dispatch_mode = os.getenv("DISPATCH_MODE", "auto").strip().lower()
     target_close_id = os.getenv("TARGET_TRADE_ID", "").strip()
 
-    print(f"=== StockIntel Auto v4.3 Pro (Institutional) | {ist_str} | Status: {market_status} | Mode: {dispatch_mode} ===")
+    print(f"=== StockIntel Auto v4.4 Pro (Bug-Fixed + 50-80 Watchlist) | {ist_str} | Status: {market_status} | Mode: {dispatch_mode} ===")
 
     prev_payload = load_existing_payload("docs/data.json")
     prev_summary = prev_payload.get("summary", {}) if isinstance(prev_payload, dict) else {}
@@ -740,7 +975,7 @@ def run_engine():
                 t["closed_at"] = ist_str
                 print(f"[TRADE] Manually closed trade {target_close_id} ({t['symbol']}).")
 
-    # Pillar 1A: India VIX Regime
+    # India VIX Regime
     india_vix, vix_regime, vix_allow_buys, vix_size_mult = get_india_vix_regime()
     print(f"[VIX] India VIX: {india_vix} | Regime: {vix_regime} | Size Multiplier: {vix_size_mult}x")
 
@@ -756,7 +991,6 @@ def run_engine():
     all_trade_symbols = [t["symbol"] for t in trades[:60]]
     fetch_list = list(dict.fromkeys(all_symbols + etf_symbols + all_trade_symbols))
 
-    # 1y OHLCV enables true EMA200, 52-week high/low, and 1M/3M Relative Strength
     ohlcv_map = feed.download_batch_ohlcv(fetch_list, period="1y", interval="1d")
     print(f"[FEED] Downloaded 1Y OHLCV history for {len(ohlcv_map)} / {len(fetch_list)} symbols.")
 
@@ -773,7 +1007,7 @@ def run_engine():
         nifty_below_ema20 = nifty_ind["ltp"] < nifty_ind["ema20"]
     nifty_crash_guard = nifty_change_pct <= NIFTY_CRASH_THRESHOLD_PCT
 
-    # Pre-compute indicators for universe -> Market Breadth & Relative Strength Percentile Rank (1-99)
+    # Market Breadth & Relative Strength Percentile Rank (1-99)
     ind_cache = {}
     above_ema20_count = 0
     advancing_count = 0
@@ -808,7 +1042,6 @@ def run_engine():
         f"Advancing: {adv_pct}% | Nifty: {nifty_change_pct:+.2f}% (1M: {nifty_ret_21d:+.1f}%)"
     )
 
-    # Convert RS composite scores into 1-99 Percentile Rank across universe
     rs_rank_map = {}
     sorted_rs_syms = sorted(rs_composite_scores.keys(), key=lambda s: rs_composite_scores[s])
     total_rs_n = max(1, len(sorted_rs_syms))
@@ -871,88 +1104,91 @@ def run_engine():
             t["close_reason"] = "EOD_315PM_SQUAREOFF"
             t["closed_at"] = ist_str
 
-    # Institutional Stage-1 Quant Filter (Liquidity + Stage-2 Structure + RS Leaders + Accumulation + R:R)
-    stage1_candidates = []
+    # Stage-1 Screening + Full Universe 50-80 Analyzed Capture
+    intraday_pool = []
+    delivery_pool = []
+    quant_watchlist_50_80 = []
+
     for sym, ind in ind_cache.items():
         ltp = ind["ltp"]
         if ltp < 40 or ltp > 15000:
             continue
 
-        # Minimum Liquidity (>= Rs. 5 Cr daily avg turnover) & Controlled Volatility (ATR% <= 5.5%)
-        if ind["avg_turnover_cr"] < MIN_TURNOVER_CR or ind["atr_pct"] > 5.5:
-            continue
-
-        # Anti-Chasing & 20-Day Resistance Ceiling Guard
-        if ind["change_pct"] > 4.5 or ind["dist_ema20_pct"] > 5.5 or ind["range_pos"] > 0.92:
-            continue
-
-        # Must hold near/above 5-day VWAP proxy & close in upper half of day's range
-        if ind["ltp"] < ind["vwap5"] * 0.995 or ind["close_strength"] < 0.45:
-            continue
-
         rs_rank = rs_rank_map.get(sym, 50)
         rs_21d = round(ind["ret_21d"] - nifty_ret_21d, 2)
         rs_63d = round(ind["ret_63d"] - nifty_ret_63d, 2)
-
-        # Must outperform Nifty over last 1 month (true relative strength)
-        if rs_rank < 60 or rs_21d < 0.0:
-            continue
-
-        # Institutional accumulation check: avoid heavy distribution stocks
-        if ind["accum_ratio"] < 0.95:
-            continue
-
         real_deliv = sym in delivery_map
         deliv_pct = delivery_map[sym] if real_deliv else round(40.0 + min(22.0, ind["vol_ratio"] * 6.0), 1)
         name, sector = meta_lookup.get(sym, (sym, "Equity"))
 
         is_intraday = (
-            ind["vol_ratio"] >= 1.5
-            and 52 <= ind["rsi"] <= 68
-            and 0.6 <= ind["change_pct"] <= 4.2
-            and ind["ltp"] > ind["ema20"]
-            and ind["ema20"] >= ind["ema50"] * 0.99
-            and ind["dist_ema20_pct"] <= 4.0
-            and ind["macd_hist"] > 0
-            and ind["is_green_body"]
+            ind["ltp"] > ind["ema20"]
+            and ind["vol_ratio"] >= 1.25
+            and 48 <= ind["rsi"] <= 73
+            and 0.4 <= ind["change_pct"] <= 5.5
+            and ind["close_strength"] >= 0.45
+            and ind["macd_hist"] > -0.15
         )
-        # Minervini Stage-2 Delivery Swing: Above EMA20 > EMA50 & Above EMA200 & Near 52W High
         is_delivery = (
             ind["ltp"] > ind["ema20"]
-            and ind["ema20"] > ind["ema50"]
-            and ind["above_ema200"]
-            and ind["pct_from_52w_high"] >= -22.0
-            and ind["pct_above_52w_low"] >= 12.0
-            and 48 <= ind["rsi"] <= 64
-            and 0.0 < ind["change_pct"] <= 4.5
-            and ind["macd_hist"] > 0
-            and rs_rank >= 65
-            and (
-                (real_deliv and deliv_pct >= 45.0 and ind["vol_ratio"] >= 1.15)
-                or (not real_deliv and ind["vol_ratio"] >= 1.25)
-            )
+            and ind["ema20"] >= ind["ema50"] * 0.995
+            and 44 <= ind["rsi"] <= 68
+            and -0.8 <= ind["change_pct"] <= 5.0
+            and ind["macd_hist"] > -0.10
+            and ind["accum_ratio"] >= 0.90
+            and rs_rank >= 50
         )
 
-        if not (is_intraday or is_delivery):
-            continue
+        module = "INTRADAY" if (is_intraday and (ind["vol_ratio"] >= 1.45 or not is_delivery)) else "DELIVERY"
+        q_score = score_stage1_setup(ind, rs_rank, rs_21d, deliv_pct, real_deliv, module)
 
-        module = "INTRADAY" if is_intraday else "DELIVERY"
         if module == "INTRADAY":
             target_px = round(ltp + max(ind["atr"] * 1.65, ltp * 0.017), 2)
-            sl_px = round(ltp - max(ind["atr"] * 0.85, ltp * 0.009), 2)
+            sl_px = round(ltp - max(ind["atr"] * 0.90, ltp * 0.009), 2)
         else:
-            target_px = round(ltp + max(ind["atr"] * 2.9, ltp * 0.048), 2)
-            sl_px = round(ltp - max(ind["atr"] * 1.4, ltp * 0.022), 2)
+            target_px = round(ltp + max(ind["atr"] * 2.8, ltp * 0.048), 2)
+            sl_px = round(ltp - max(ind["atr"] * 1.45, ltp * 0.023), 2)
 
         risk = ltp - sl_px
         reward = target_px - ltp
         rr_ratio = round(reward / risk, 2) if risk > 0 else 0.0
-        if rr_ratio < MIN_RR_RATIO:
-            continue
-
         ml_prob = ml_win_probability(ind, deliv_pct, rs_rank=rs_rank, real_delivery=real_deliv)
 
-        stage1_candidates.append({
+        # Capture liquid stocks analyzed in the 50 to 80 score band for separate Watchlist tab
+        if ind["avg_turnover_cr"] >= MIN_TURNOVER_CR and 50 <= q_score <= 80:
+            quant_watchlist_50_80.append({
+                "symbol": sym,
+                "company_name": name,
+                "sector": sector,
+                "module": module,
+                "ltp": ltp,
+                "change_pct": ind["change_pct"],
+                "score": q_score,
+                "verdict": "BUY WATCH" if q_score >= 70 else ("WATCH" if q_score >= 60 else "NEUTRAL"),
+                "analysis_type": "Quant Screener",
+                "rsi": ind["rsi"],
+                "volume_ratio": ind["vol_ratio"],
+                "accum_ratio": ind["accum_ratio"],
+                "rs_rank": rs_rank,
+                "rs_21d": rs_21d,
+                "delivery_pct": deliv_pct,
+                "turnover_cr": ind["avg_turnover_cr"],
+                "rr_ratio": rr_ratio,
+                "target_price": target_px,
+                "stop_loss": sl_px,
+                "ml_win_prob": ml_prob,
+                "reason": build_quant_reason(ind, rs_rank),
+            })
+
+        # Non-negotiable safety gates for Stage-1 AI Shortlist
+        if ind["avg_turnover_cr"] < MIN_TURNOVER_CR or ind["atr_pct"] > 6.0:
+            continue
+        if ind["change_pct"] > 6.0 or ind["dist_ema20_pct"] > 7.5:
+            continue
+        if not (is_intraday or is_delivery) or q_score < 58 or rr_ratio < MIN_RR_RATIO:
+            continue
+
+        item = {
             "symbol": sym,
             "company_name": name,
             "sector": sector,
@@ -973,26 +1209,43 @@ def run_engine():
             "dist_ema20_pct": ind["dist_ema20_pct"],
             "range_pos": ind["range_pos"],
             "rr_ratio": rr_ratio,
+            "quant_score": q_score,
             "ml_win_prob": ml_prob,
             "entry_price": ltp,
             "target_price": target_px,
             "stop_loss": sl_px,
-        })
+        }
+        if module == "INTRADAY":
+            intraday_pool.append(item)
+        else:
+            delivery_pool.append(item)
 
-    stage1_candidates.sort(
-        key=lambda x: (x["ml_win_prob"], x["rs_rank"], x["accum_ratio"], x["volume_ratio"]),
-        reverse=True,
-    )
+    intraday_pool.sort(key=lambda x: (x["quant_score"], x["volume_ratio"], x["rs_rank"]), reverse=True)
+    delivery_pool.sort(key=lambda x: (x["quant_score"], x["rs_rank"], x["accum_ratio"]), reverse=True)
+    stage1_total = len(intraday_pool) + len(delivery_pool)
+    print(f"[STAGE-1] Passed: {stage1_total} (Intraday: {len(intraday_pool)}, Delivery: {len(delivery_pool)})")
 
-    # Pillars 4, 5, 6: Run 15m Timing + Fundamentals/Earnings + Google News ONLY on Top Shortlist
-    pre_shortlist = stage1_candidates[:12]
+    pre_shortlist = intraday_pool[:5] + delivery_pool[:7]
+    if len(pre_shortlist) < 8:
+        extras = [c for c in (intraday_pool[5:] + delivery_pool[7:])]
+        extras.sort(key=lambda x: x["quant_score"], reverse=True)
+        pre_shortlist.extend(extras[: max(0, 10 - len(pre_shortlist))])
+
     timing_15m_map = fetch_intraday_15m_timing([c["symbol"] for c in pre_shortlist])
 
     quality_shortlist = []
     quality_rejected = 0
+    intra_selected = 0
+    deliv_selected = 0
+
     for cand in pre_shortlist:
         if len(quality_shortlist) >= 8:
             break
+        if cand["module"] == "INTRADAY" and intra_selected >= 4 and deliv_selected < 4:
+            continue
+        if cand["module"] == "DELIVERY" and deliv_selected >= 5 and intra_selected < 3:
+            continue
+
         ok, qual_note, det_sector, fund_metrics = check_fundamentals_and_earnings(cand["symbol"], cand["sector"])
         if not ok:
             quality_rejected += 1
@@ -1005,7 +1258,6 @@ def run_engine():
         if cand["sector"] == "Equity" and det_sector:
             cand["sector"] = det_sector
 
-        # Attach 15m intraday timing check
         t15 = timing_15m_map.get(cand["symbol"])
         if t15:
             cand["intraday_timing"] = t15["status"]
@@ -1014,7 +1266,6 @@ def run_engine():
             cand["intraday_timing"] = "15m N/A"
             cand["intraday_timing_passed"] = True
 
-        # Attach Free Google News India RSS Headlines + Red Flag Check
         headlines, red_flags = fetch_google_news_headlines(cand["symbol"], cand["company_name"], max_items=3)
         cand["news_headlines"] = headlines
         cand["news_red_flags"] = red_flags
@@ -1022,6 +1273,10 @@ def run_engine():
             print(f"[NEWS RED FLAG] {cand['symbol']}: {red_flags}")
 
         quality_shortlist.append(cand)
+        if cand["module"] == "INTRADAY":
+            intra_selected += 1
+        else:
+            deliv_selected += 1
 
     market_ctx = {
         "india_vix": india_vix,
@@ -1038,88 +1293,84 @@ def run_engine():
         cand.update(debate)
         final_signals.append(cand)
 
-    # Sort final equity picks by final_score & RS rank
     final_signals.sort(key=lambda x: (x["final_score"], x.get("rs_rank", 50)), reverse=True)
 
+    # Build Separate 50-80 Analyzed Stocks List (AI-evaluated 50-80 + Top Quant 50-80, deduplicated)
+    analyzed_50_80_map = {}
+    ai_evaluated_syms = {s["symbol"] for s in final_signals}
+
+    for s in final_signals:
+        if 50 <= int(s["final_score"]) <= 80:
+            analyzed_50_80_map[s["symbol"]] = {
+                "symbol": s["symbol"],
+                "company_name": s["company_name"],
+                "sector": s["sector"],
+                "module": s["module"],
+                "ltp": s["ltp"],
+                "change_pct": s["change_pct"],
+                "score": int(s["final_score"]),
+                "verdict": s["verdict"],
+                "analysis_type": "AI + Quant",
+                "rsi": s["rsi"],
+                "volume_ratio": s["volume_ratio"],
+                "accum_ratio": s.get("accum_ratio", 1.0),
+                "rs_rank": s.get("rs_rank", 50),
+                "rs_21d": s.get("rs_21d", 0.0),
+                "delivery_pct": s["delivery_pct"],
+                "turnover_cr": s.get("turnover_cr", 0.0),
+                "rr_ratio": s.get("rr_ratio", 1.8),
+                "target_price": s["target_price"],
+                "stop_loss": s["stop_loss"],
+                "ml_win_prob": s["ml_win_prob"],
+                "bull_score": s["bull_score"],
+                "bear_score": s["bear_score"],
+                "bull_thesis": s["bull_thesis"],
+                "bear_risk": s["bear_risk"],
+                "intraday_timing": s.get("intraday_timing", "N/A"),
+                "quality_note": s.get("quality_note", "N/A"),
+                "reason": s["bear_risk"],
+            }
+
+    # Add Quant-analyzed 50-80 stocks (excluding ones that scored >80 in AI debate)
+    quant_watchlist_50_80.sort(key=lambda x: (x["score"], x["rs_rank"], x["turnover_cr"]), reverse=True)
+    for q in quant_watchlist_50_80:
+        sym = q["symbol"]
+        if sym in ai_evaluated_syms:
+            continue
+        if sym not in analyzed_50_80_map:
+            analyzed_50_80_map[sym] = q
+
+    analyzed_50_80 = sorted(
+        analyzed_50_80_map.values(),
+        key=lambda x: (x["score"], x["analysis_type"] == "AI + Quant", x.get("rs_rank", 50)),
+        reverse=True,
+    )[:40]
+
+    # Dynamic SIP ETF Signals
     for sym, name, sector in SIP_ETF_INSTRUMENTS[:2]:
         df = ohlcv_map.get(sym)
         if df is not None and len(df) >= 15:
             ind = compute_indicators(df)
-            ltp = ind["ltp"]
-            final_signals.append({
-                "symbol": sym,
-                "company_name": name,
-                "sector": sector,
-                "module": "SIP_MF",
-                "ltp": ltp,
-                "change_pct": ind["change_pct"],
-                "delivery_pct": 85.0,
-                "rsi": ind["rsi"],
-                "volume_ratio": ind["vol_ratio"],
-                "accum_ratio": ind["accum_ratio"],
-                "rs_rank": 50,
-                "rr_ratio": 2.0,
-                "turnover_cr": ind["avg_turnover_cr"],
-                "quality_note": "Index ETF",
-                "intraday_timing": "SIP Core",
-                "intraday_timing_passed": True,
-                "news_headlines": [],
-                "ml_win_prob": 78.5,
-                "bull_score": 82,
-                "bear_score": 24,
-                "final_score": 81,
-                "verdict": "STRONG BUY",
-                "entry_price": ltp,
-                "target_price": round(ltp * 1.12, 2),
-                "stop_loss": round(ltp * 0.94, 2),
-                "bull_thesis": "Low-cost index compounding vehicle ideal for systematic monthly SIP accumulation.",
-                "bear_risk": "Tracks broad Nifty index drawdown during global macro sell-offs.",
-                "ai_verified": True,
-            })
+            final_signals.append(compute_dynamic_etf_signal(sym, name, sector, ind, india_vix))
 
+    # Dynamic Bond / G-Sec Signals
     for sym, name, sector in BOND_DEBT_INSTRUMENTS[:2]:
         df = ohlcv_map.get(sym)
-        if df is not None and len(df) >= 2:
-            valid_closes = df["Close"].dropna()
-            ltp = round(safe_float(valid_closes.iloc[-1], 1000.05), 2) if len(valid_closes) > 0 else 1000.05
-        else:
-            ltp = 1000.05
-        chg = compute_indicators(df)["change_pct"] if (df is not None and len(df) >= 15) else 0.02
-        final_signals.append({
-            "symbol": sym,
-            "company_name": name,
-            "sector": sector,
-            "module": "BOND_DEBT",
-            "ltp": ltp,
-            "change_pct": chg,
-            "delivery_pct": 99.0,
-            "rsi": 52.0,
-            "volume_ratio": 1.0,
-            "accum_ratio": 1.0,
-            "rs_rank": 50,
-            "rr_ratio": 4.5,
-            "turnover_cr": 0.0,
-            "quality_note": "Sovereign Debt",
-            "intraday_timing": "Cash Park",
-            "intraday_timing_passed": True,
-            "news_headlines": [],
-            "ml_win_prob": 88.0,
-            "bull_score": 85,
-            "bear_score": 15,
-            "final_score": 85,
-            "verdict": "BUY",
-            "entry_price": ltp,
-            "target_price": round(ltp * 1.068, 2),
-            "stop_loss": round(ltp * 0.985, 2),
-            "bull_thesis": "Sovereign T-Bill/G-Sec backed capital preservation with ~6.8% annualized yield.",
-            "bear_risk": "Minimal price upside; suited for parking idle cash between equity swings.",
-            "ai_verified": True,
-        })
+        final_signals.append(compute_dynamic_bond_signal(sym, name, sector, df, india_vix, breadth_regime))
 
+    # Portfolio & True Daily Drawdown Calculation (Fixes Bug #4)
     realized_pnl = round(sum(safe_float(t.get("pnl")) for t in trades if t["status"] == "CLOSED"), 2)
     unrealized_pnl = round(sum(safe_float(t.get("pnl")) for t in trades if t["status"] == "OPEN"), 2)
     total_pnl = round(realized_pnl + unrealized_pnl, 2)
-    daily_drawdown_pct = (total_pnl / INITIAL_CAPITAL) * 100.0
+
+    prior_history = db.load_daily_history(limit=10) if db_ok else prev_payload.get("daily_history", [])
+    prev_day_pnl = 0.0
+    for h in reversed(prior_history):
+        if str(h.get("trade_date")) < today_str:
+            prev_day_pnl = safe_float(h.get("total_pnl"), 0.0)
+            break
+    today_pnl_delta = round(total_pnl - prev_day_pnl, 2)
+    daily_drawdown_pct = (today_pnl_delta / INITIAL_CAPITAL) * 100.0
 
     open_trades = [t for t in trades if t["status"] == "OPEN"]
     open_symbols_set = {t["symbol"] for t in open_trades}
@@ -1137,17 +1388,16 @@ def run_engine():
         or nifty_crash_guard
         or (not vix_allow_buys)
     )
-    can_buy_now = (market_status == "LIVE_MARKET" or dispatch_mode == "force_scan")
+    # Fix Bug #6: Never open new paper trades during AFTER_HOURS / WEEKEND even if user clicks Scan Now
+    can_buy_now = (market_status == "LIVE_MARKET")
     is_intraday_entry_window = (9 * 60 + 30 <= mins_ist <= 14 * 60 + 30) and market_status == "LIVE_MARKET"
 
-    # Institutional Regime Scaling (Nifty EMA20 + Market Breadth + VIX)
     min_buy_score = 78
     if nifty_below_ema20 or breadth_regime == "WEAK":
         min_buy_score = 82
     breadth_mult = 1.0 if breadth_regime == "STRONG" else (0.85 if breadth_regime == "NEUTRAL" else 0.6)
     regime_size_mult = vix_size_mult * breadth_mult * (0.75 if nifty_below_ema20 else 1.0)
 
-    # Automated Paper-Trading Execution (with Conviction-Based Position Sizing)
     if (
         not circuit_breaker_active
         and can_buy_now
@@ -1250,7 +1500,7 @@ def run_engine():
     avg_scan_duration_sec = round(sum(recent_durations) / len(recent_durations), 1)
 
     summary = {
-        "app_version": "StockIntel Auto v4.3 Pro",
+        "app_version": "StockIntel Auto v4.4 Pro",
         "ist_time_str": ist_str,
         "scan_date": today_str,
         "scan_count_today": scan_count_today,
@@ -1263,9 +1513,11 @@ def run_engine():
         "ai_fallback_calls": ai_engine.fallback_calls,
         "db_connected": db_ok,
         "universe_count": len(all_symbols),
-        "stage1_passed": len(stage1_candidates),
+        "stage1_passed": stage1_total,
+        "analyzed_50_80_count": len(analyzed_50_80),
         "quality_rejected": quality_rejected,
         "daily_score": daily_score,
+        "today_pnl_delta": today_pnl_delta,
         "circuit_breaker_active": circuit_breaker_active,
         "india_vix": india_vix,
         "vix_regime": vix_regime,
@@ -1318,6 +1570,7 @@ def run_engine():
         "summary": summary,
         "portfolio": portfolio,
         "signals": final_signals,
+        "analyzed_50_80": analyzed_50_80,
         "paper_trades": trades[:60],
         "daily_history": history_list,
     }
@@ -1325,7 +1578,8 @@ def run_engine():
     atomic_write_json("docs/data.json", output_payload)
     print(
         f"[DONE] Scan #{scan_count_today} completed in {scan_duration_sec}s | "
-        f"Breadth: {market_breadth_pct}% ({breadth_regime}) | Signals: {len(final_signals)} | "
+        f"Breadth: {market_breadth_pct}% ({breadth_regime}) | Signals: {len(final_signals)} "
+        f"(Intra: {intra_selected}, Deliv: {deliv_selected}) | 50-80 Watchlist: {len(analyzed_50_80)} | "
         f"AI Live/Fallback: {ai_engine.live_calls}/{ai_engine.fallback_calls} | "
         f"Open Trades: {len(open_trades)} | Total P&L: ₹{total_pnl}"
     )
