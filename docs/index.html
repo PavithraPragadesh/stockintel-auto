@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>StockIntel Auto v4.1 Pro — Nifty 500 AI & Paper Trading</title>
+  <title>StockIntel Auto v4.3 Pro — Nifty 500 AI & Paper Trading</title>
   <link rel="manifest" href="manifest.json" />
   <meta name="theme-color" content="#0b1120" />
   <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png" />
@@ -17,6 +17,8 @@
     .badge-avoid { background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.35); }
     .tab-active { background: #2563eb; color: #ffffff; }
     .tab-inactive { background: #1e293b; color: #94a3b8; }
+    @keyframes pulseDot { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.4; transform: scale(0.8); } }
+    .pulse-dot { animation: pulseDot 1.2s ease-in-out infinite; }
   </style>
 </head>
 <body class="min-h-screen pb-14">
@@ -27,16 +29,20 @@
       <div class="flex items-center gap-3">
         <div class="w-9 h-9 rounded-xl bg-blue-600 flex items-center justify-center font-bold text-white shadow">SI</div>
         <div>
-          <div class="flex items-center gap-2">
-            <h1 class="font-bold text-base sm:text-lg text-white">StockIntel Auto <span class="text-blue-400">v4.1 Pro</span></h1>
+          <div class="flex flex-wrap items-center gap-2">
+            <h1 class="font-bold text-base sm:text-lg text-white">StockIntel Auto <span class="text-blue-400">v4.3 Pro</span></h1>
             <span id="marketBadge" class="text-[11px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 font-medium">LOADING...</span>
+            <span id="scanLivePill" class="hidden inline-flex items-center gap-1.5 text-[11px] px-2.5 py-0.5 rounded-full bg-blue-500/20 text-blue-300 border border-blue-500/40 font-semibold">
+              <span class="w-2 h-2 rounded-full bg-blue-400 pulse-dot"></span>
+              <span id="scanLivePillText">SCANNING...</span>
+            </span>
           </div>
-          <p id="lastUpdated" class="text-xs text-slate-400">Syncing cloud engine...</p>
+          <p id="lastUpdated" class="text-xs text-slate-400 mt-0.5">Syncing cloud engine...</p>
         </div>
       </div>
 
       <div class="flex items-center gap-2">
-        <button onclick="loadDashboard(true)" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 border border-slate-700 transition">
+        <button onclick="loadDashboard(true); checkLiveWorkflowStatus(true);" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 border border-slate-700 transition">
           Refresh
         </button>
         <button id="scanNowBtn" onclick="triggerCloudWorkflow('force_scan', '')" class="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white shadow transition">
@@ -50,6 +56,21 @@
   </header>
 
   <main class="max-w-7xl mx-auto px-4 pt-5 space-y-5">
+
+    <!-- Live Scanning Status & ETA Banner -->
+    <div id="liveScanBanner" class="hidden p-3.5 rounded-xl bg-blue-950/70 border border-blue-500/40 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <span class="w-3 h-3 rounded-full bg-blue-400 pulse-dot shrink-0"></span>
+        <div>
+          <p id="liveScanTitle" class="text-xs sm:text-sm font-bold text-blue-200">Scanning Market Now...</p>
+          <p id="liveScanSub" class="text-[11px] text-blue-300/90 mt-0.5">Checking Nifty 500, Breadth, RS Leaders, 15m VWAP, News & Institutional AI Judge...</p>
+        </div>
+      </div>
+      <div class="text-right">
+        <p id="liveScanEta" class="text-xs sm:text-sm font-mono font-bold text-white">Elapsed: 0s | Est. ~1m 15s left</p>
+        <p id="liveScanAvgNote" class="text-[10px] text-blue-300/80">Auto-refreshes when scan finishes</p>
+      </div>
+    </div>
 
     <!-- Status Banner -->
     <div id="toastBanner" class="hidden p-3 rounded-xl text-xs font-medium border"></div>
@@ -92,13 +113,18 @@
 
     <!-- Engine Telemetry Strip -->
     <section class="card px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-300">
-      <div class="flex flex-wrap items-center gap-4">
+      <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+        <span>Today's Scan: <strong id="statScanCount" class="text-blue-400">#-</strong></span>
         <span>Nifty 500 Scanned: <strong id="statUniverse" class="text-white">0</strong></span>
-        <span>Stage-1 Quant Passed: <strong id="statStage1" class="text-blue-400">0</strong></span>
+        <span>Stage-1 Passed: <strong id="statStage1" class="text-blue-400">0</strong></span>
+        <span>India VIX: <strong id="statVix" class="text-emerald-400">--</strong></span>
+        <span>Nifty Trend: <strong id="statNifty" class="text-slate-200">--</strong></span>
+        <span>Breadth: <strong id="statBreadth" class="text-slate-200">--</strong></span>
         <span>FII Net: <strong id="statFii" class="text-slate-200">₹0 Cr</strong></span>
         <span>DII Net: <strong id="statDii" class="text-slate-200">₹0 Cr</strong></span>
       </div>
       <div class="flex items-center gap-2">
+        <span id="aiHealthBadge" class="px-2 py-0.5 rounded bg-slate-800 text-slate-300">AI: Checking</span>
         <span id="dbStatusBadge" class="px-2 py-0.5 rounded bg-slate-800 text-slate-300">Neon DB: Checking</span>
       </div>
     </section>
@@ -207,9 +233,38 @@
     let activeTab = 'ALL';
     let pnlChartInstance = null;
 
+    // Live Scan Tracking State
+    let activeRun = null;
+    let avgWorkflowDurationSec = 75;
+    let etaTicker = null;
+    let pollTimer = null;
+    let waitingForDataPublish = false;
+    let prevScanTimestamp = null;
+
     function fmtINR(val) {
       const num = Number(val || 0);
       return '₹' + num.toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+    }
+
+    function fmtDuration(sec) {
+      const s = Math.max(0, Math.round(Number(sec || 0)));
+      if (s < 60) return `${s}s`;
+      const m = Math.floor(s / 60);
+      const rem = s % 60;
+      return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
+    }
+
+    function detectRepoSlug() {
+      const saved = (localStorage.getItem('si_repo') || '').trim();
+      if (saved && saved.includes('/')) return saved;
+      // Auto-detect from GitHub Pages URL: https://<owner>.github.io/<repo>/
+      const host = window.location.hostname || '';
+      if (host.endsWith('.github.io')) {
+        const owner = host.replace('.github.io', '');
+        const segs = window.location.pathname.split('/').filter(Boolean);
+        if (owner && segs.length > 0) return `${owner}/${segs[0]}`;
+      }
+      return '';
     }
 
     function showBanner(msg, type = 'info') {
@@ -219,6 +274,131 @@
       else if (type === 'error') el.classList.add('bg-rose-950/60', 'border-rose-500/40', 'text-rose-200');
       else el.classList.add('bg-blue-950/60', 'border-blue-500/40', 'text-blue-200');
       el.textContent = msg;
+    }
+
+    function updateEtaDisplay() {
+      if (!activeRun) return;
+      const startIso = activeRun.run_started_at || activeRun.created_at;
+      const elapsedSec = Math.max(0, Math.floor((Date.now() - new Date(startIso).getTime()) / 1000));
+      const estTotal = Math.max(45, Math.round(avgWorkflowDurationSec));
+      const remaining = estTotal - elapsedSec;
+
+      const etaEl = document.getElementById('liveScanEta');
+      const pillText = document.getElementById('scanLivePillText');
+
+      if (activeRun.status === 'queued') {
+        etaEl.textContent = `Queued (${fmtDuration(elapsedSec)}) | Avg scan: ~${fmtDuration(estTotal)}`;
+        pillText.textContent = 'QUEUED...';
+      } else if (remaining > 5) {
+        etaEl.textContent = `Elapsed: ${fmtDuration(elapsedSec)} | Est. ~${fmtDuration(remaining)} left`;
+        pillText.textContent = `SCANNING (~${fmtDuration(remaining)} left)`;
+      } else {
+        etaEl.textContent = `Elapsed: ${fmtDuration(elapsedSec)} | Finishing up...`;
+        pillText.textContent = 'SCANNING (Finishing...)';
+      }
+    }
+
+    function setLiveScanningUI(run) {
+      const banner = document.getElementById('liveScanBanner');
+      const pill = document.getElementById('scanLivePill');
+      const scanBtn = document.getElementById('scanNowBtn');
+
+      if (run) {
+        activeRun = run;
+        banner.classList.remove('hidden');
+        pill.classList.remove('hidden');
+        const triggerLabel = run.event === 'schedule' ? 'Scheduled 30-Min Market Scan' : 'Manual Cloud Scan';
+        document.getElementById('liveScanTitle').textContent =
+          run.status === 'queued' ? `${triggerLabel} Queued...` : `${triggerLabel} in Progress...`;
+        document.getElementById('liveScanAvgNote').textContent =
+          `Typical full run takes ~${fmtDuration(avgWorkflowDurationSec)} • Auto-updates on completion`;
+
+        scanBtn.textContent = 'Scanning...';
+        scanBtn.disabled = true;
+        scanBtn.classList.add('opacity-60', 'cursor-not-allowed');
+
+        updateEtaDisplay();
+        if (!etaTicker) etaTicker = setInterval(updateEtaDisplay, 1000);
+      } else {
+        activeRun = null;
+        banner.classList.add('hidden');
+        pill.classList.add('hidden');
+        scanBtn.textContent = 'Scan Now';
+        scanBtn.disabled = false;
+        scanBtn.classList.remove('opacity-60', 'cursor-not-allowed');
+        if (etaTicker) {
+          clearInterval(etaTicker);
+          etaTicker = null;
+        }
+      }
+    }
+
+    async function checkLiveWorkflowStatus(force = false) {
+      const repo = detectRepoSlug();
+      if (!repo) return;
+
+      const token = (localStorage.getItem('si_token') || '').trim();
+      const headers = { 'Accept': 'application/vnd.github+json' };
+      if (token) headers['Authorization'] = `Bearer ${token}`;
+
+      try {
+        const res = await fetch(
+          `https://api.github.com/repos/${repo}/actions/workflows/stockintel_v4.yml/runs?per_page=6`,
+          { headers, cache: 'no-store' }
+        );
+        if (!res.ok) return;
+        const json = await res.json();
+        const runs = json.workflow_runs || [];
+        if (!runs.length) return;
+
+        // Calculate realistic full workflow average duration from completed runs
+        const completedDurations = runs
+          .filter(r => r.status === 'completed' && r.run_started_at && r.updated_at)
+          .map(r => (new Date(r.updated_at).getTime() - new Date(r.run_started_at).getTime()) / 1000)
+          .filter(s => s >= 15 && s <= 600);
+        if (completedDurations.length > 0) {
+          avgWorkflowDurationSec = Math.round(
+            completedDurations.reduce((a, b) => a + b, 0) / completedDurations.length
+          );
+        }
+
+        const running = runs.find(r => r.status === 'in_progress' || r.status === 'queued');
+        if (running) {
+          waitingForDataPublish = true;
+          prevScanTimestamp = appData?.summary?.ist_time_str || prevScanTimestamp;
+          setLiveScanningUI(running);
+          scheduleNextPoll(15000);
+        } else {
+          const wasScanning = Boolean(activeRun) || waitingForDataPublish;
+          setLiveScanningUI(null);
+          if (wasScanning) {
+            showBanner('Scan completed! Waiting for GitHub Pages to publish updated data...', 'info');
+            await loadDashboard(false);
+            if (appData?.summary?.ist_time_str && appData.summary.ist_time_str !== prevScanTimestamp) {
+              waitingForDataPublish = false;
+              showBanner(
+                `Scan #${appData.summary.scan_count_today || 1} updated (${appData.summary.ist_time_str})!`,
+                'success'
+              );
+            } else {
+              // Retry data.json once Pages finishes deploying (~15-30s)
+              setTimeout(async () => {
+                await loadDashboard(false);
+                waitingForDataPublish = false;
+              }, 15000);
+            }
+          }
+          // Stay safely inside GitHub's 60 req/hr unauthenticated limit when idle
+          scheduleNextPoll(token ? 25000 : 75000);
+        }
+      } catch (err) {
+        scheduleNextPoll(90000);
+      }
+    }
+
+    function scheduleNextPoll(ms) {
+      if (pollTimer) clearTimeout(pollTimer);
+      pollTimer = setTimeout(() => checkLiveWorkflowStatus(false), ms);
     }
 
     function setTab(tab) {
@@ -257,23 +437,43 @@
       const signals = (appData.signals || []).filter(s => activeTab === 'ALL' || s.module === activeTab);
 
       if (!signals.length) {
-        container.innerHTML = `<div class="card p-6 col-span-full text-center text-xs text-slate-400">No signals in this category yet. Click <strong>Scan Now</strong> or wait for the next 30-minute NSE scan.</div>`;
+        container.innerHTML = `<div class="card p-6 col-span-full text-center text-xs text-slate-400">No signals passed the strict quality filters in this category. Click <strong>Scan Now</strong> or wait for the next 30-minute NSE scan.</div>`;
         return;
       }
 
       container.innerHTML = signals.map(s => {
         const badgeCls = s.verdict.includes('BUY') ? 'badge-buy' : (s.verdict === 'HOLD' ? 'badge-hold' : 'badge-avoid');
         const chgColor = s.change_pct >= 0 ? 'text-emerald-400' : 'text-rose-400';
+        const qualBadge = s.quality_note
+          ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-800/90 text-emerald-300 border border-emerald-500/20">${s.quality_note}</span>`
+          : '';
+        const rsBadge = (s.rs_rank && s.module !== 'SIP_MF' && s.module !== 'BOND_DEBT')
+          ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 font-semibold">RS ${s.rs_rank}</span>`
+          : '';
+        const t15Badge = (s.intraday_timing && s.module !== 'SIP_MF' && s.module !== 'BOND_DEBT')
+          ? `<span class="text-[10px] px-1.5 py-0.5 rounded ${s.intraday_timing_passed === false ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30' : 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'}">${s.intraday_timing}</span>`
+          : '';
+        const turnoverStr = s.turnover_cr ? `<span>Turn: <strong class="text-slate-200">₹${s.turnover_cr}Cr</strong></span>` : '';
+        const rrStr = s.rr_ratio ? `<span>R:R <strong class="text-emerald-300">1:${s.rr_ratio}</strong></span>` : '';
+        const accumStr = (s.accum_ratio && s.module !== 'SIP_MF' && s.module !== 'BOND_DEBT') ? `<span>Acc: <strong class="text-slate-200">${s.accum_ratio}x</strong></span>` : '';
+        const newsLine = (s.news_headlines && s.news_headlines.length > 0)
+          ? `<p class="text-[10px] text-slate-400 pt-1 border-t border-slate-800/70 truncate" title="${s.news_headlines[0].replace(/"/g, '"')}">📰 ${s.news_headlines[0]}</p>`
+          : '';
         return `
           <div class="card p-4 flex flex-col justify-between space-y-3">
             <div>
               <div class="flex items-start justify-between gap-2">
                 <div>
-                  <span class="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded bg-slate-800 text-blue-300 font-semibold">${s.module.replace('_', ' ')}</span>
+                  <div class="flex items-center gap-1.5 flex-wrap">
+                    <span class="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded bg-slate-800 text-blue-300 font-semibold">${s.module.replace('_', ' ')}</span>
+                    ${rsBadge}
+                    ${t15Badge}
+                    ${qualBadge}
+                  </div>
                   <h3 class="font-bold text-base text-white mt-1.5">${s.symbol} <span class="text-xs font-normal text-slate-400">• ${s.sector}</span></h3>
                   <p class="text-[11px] text-slate-400 truncate">${s.company_name}</p>
                 </div>
-                <span class="text-[11px] font-bold px-2.5 py-1 rounded-lg ${badgeCls}">${s.verdict}</span>
+                <span class="text-[11px] font-bold px-2.5 py-1 rounded-lg shrink-0 ${badgeCls}">${s.verdict}</span>
               </div>
 
               <div class="grid grid-cols-3 gap-2 mt-3 p-2.5 rounded-xl bg-slate-900/80 text-xs">
@@ -297,12 +497,16 @@
               <div class="mt-3 space-y-1.5 text-[11px]">
                 <p class="text-emerald-300/90"><strong>Bull (${s.bull_score}):</strong> ${s.bull_thesis}</p>
                 <p class="text-rose-300/90"><strong>Bear (${s.bear_score}):</strong> ${s.bear_risk}</p>
+                ${newsLine}
               </div>
             </div>
 
-            <div class="pt-2 border-t border-slate-800 flex items-center justify-between text-[11px] text-slate-400">
+            <div class="pt-2 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
               <span>RSI: <strong class="text-slate-200">${s.rsi}</strong></span>
               <span>Vol: <strong class="text-slate-200">${s.volume_ratio}x</strong></span>
+              ${accumStr}
+              ${rrStr}
+              ${turnoverStr}
               <span>Deliv: <strong class="text-slate-200">${s.delivery_pct}%</strong></span>
             </div>
           </div>
@@ -400,8 +604,22 @@
         const s = appData.summary;
         const p = appData.portfolio;
 
-        document.getElementById('marketBadge').textContent = s.market_status.replace('_', ' ');
-        document.getElementById('lastUpdated').textContent = 'Last Scan: ' + s.ist_time_str;
+        const mBadge = document.getElementById('marketBadge');
+        mBadge.textContent = s.market_status.replace(/_/g, ' ');
+        mBadge.className = s.market_status === 'LIVE_MARKET'
+          ? 'text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-semibold'
+          : 'text-[11px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 font-medium';
+
+        // Last Scan Time + Today's Scan # + Duration
+        const scanNumText = s.scan_count_today ? ` • Scan #${s.scan_count_today} today` : '';
+        const durText = s.scan_duration_sec ? ` (Took ${fmtDuration(s.scan_duration_sec)})` : '';
+        document.getElementById('lastUpdated').textContent = `Last Scan: ${s.ist_time_str}${scanNumText}${durText}`;
+
+        if (s.avg_scan_duration_sec && s.avg_scan_duration_sec > 10) {
+          // Add ~25s overhead for GitHub Actions checkout + pip cache
+          avgWorkflowDurationSec = Math.max(avgWorkflowDurationSec, Math.round(s.avg_scan_duration_sec + 25));
+        }
+
         document.getElementById('kpiCapital').textContent = fmtINR(p.total_capital);
         document.getElementById('kpiCash').textContent = 'Available Cash: ' + fmtINR(p.available_cash);
         document.getElementById('kpiInvested').textContent = fmtINR(p.invested_amount);
@@ -417,10 +635,54 @@
         document.getElementById('kpiDailyScore').textContent = s.daily_score;
         document.getElementById('kpiAiMode').textContent = 'AI: ' + s.ai_mode;
 
+        document.getElementById('statScanCount').textContent = s.scan_count_today ? `#${s.scan_count_today} today` : '#-';
         document.getElementById('statUniverse').textContent = s.universe_count;
         document.getElementById('statStage1').textContent = s.stage1_passed;
         document.getElementById('statFii').textContent = `₹${s.fii_net_cr} Cr`;
         document.getElementById('statDii').textContent = `₹${s.dii_net_cr} Cr`;
+
+        // India VIX Telemetry
+        const vixEl = document.getElementById('statVix');
+        if (s.india_vix !== null && s.india_vix !== undefined) {
+          const vReg = s.vix_regime || 'NORMAL';
+          vixEl.textContent = `${s.india_vix} (${vReg.replace('_', ' ')})`;
+          vixEl.className = vReg === 'HIGH_FEAR' ? 'text-rose-400 font-bold' : (vReg === 'ELEVATED' ? 'text-amber-400 font-bold' : 'text-emerald-400 font-bold');
+        } else {
+          vixEl.textContent = 'N/A';
+          vixEl.className = 'text-slate-400';
+        }
+
+        // Nifty Trend Telemetry
+        const niftyEl = document.getElementById('statNifty');
+        if (s.nifty_change_pct !== undefined) {
+          const sign = s.nifty_change_pct >= 0 ? '+' : '';
+          const emaLabel = s.nifty_below_ema20 ? 'Below EMA20' : 'Above EMA20';
+          niftyEl.textContent = `${sign}${s.nifty_change_pct}% (${emaLabel})`;
+          niftyEl.className = s.nifty_below_ema20 ? 'text-amber-300 font-semibold' : 'text-emerald-300 font-semibold';
+        }
+
+        // Market Breadth Telemetry
+        const brEl = document.getElementById('statBreadth');
+        if (s.market_breadth_pct !== undefined) {
+          const bReg = s.breadth_regime || 'NEUTRAL';
+          brEl.textContent = `${s.market_breadth_pct}% > EMA20 (${bReg})`;
+          brEl.className = bReg === 'STRONG' ? 'text-emerald-400 font-semibold' : (bReg === 'WEAK' ? 'text-rose-400 font-semibold' : 'text-amber-300 font-semibold');
+        }
+
+        // AI Live vs Fallback Health Badge
+        const aiBadge = document.getElementById('aiHealthBadge');
+        if (s.ai_live_calls !== undefined) {
+          if (s.ai_live_calls > 0) {
+            aiBadge.textContent = `AI Live: ${s.ai_live_calls} OK`;
+            aiBadge.className = 'px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-700/40';
+          } else if (s.ai_fallback_calls > 0) {
+            aiBadge.textContent = `AI Fallback (${s.ai_fallback_calls})`;
+            aiBadge.className = 'px-2 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-700/40';
+          } else {
+            aiBadge.textContent = 'AI Ready';
+            aiBadge.className = 'px-2 py-0.5 rounded bg-slate-800 text-slate-300';
+          }
+        }
 
         const dbBadge = document.getElementById('dbStatusBadge');
         dbBadge.textContent = s.db_connected ? 'Neon DB: Connected ✓' : 'Neon DB: JSON Mode';
@@ -435,7 +697,7 @@
     }
 
     function openTokenModal() {
-      document.getElementById('cfgRepo').value = localStorage.getItem('si_repo') || '';
+      document.getElementById('cfgRepo').value = localStorage.getItem('si_repo') || detectRepoSlug() || '';
       document.getElementById('cfgBranch').value = localStorage.getItem('si_branch') || 'main';
       document.getElementById('cfgToken').value = localStorage.getItem('si_token') || '';
       document.getElementById('tokenModal').classList.remove('hidden');
@@ -451,10 +713,11 @@
       localStorage.setItem('si_token', document.getElementById('cfgToken').value.trim());
       closeTokenModal();
       showBanner('GitHub Cloud Token saved locally in browser.', 'success');
+      checkLiveWorkflowStatus(true);
     }
 
     async function triggerCloudWorkflow(mode, tradeId) {
-      const repo = localStorage.getItem('si_repo');
+      const repo = detectRepoSlug();
       const branch = localStorage.getItem('si_branch') || 'main';
       const token = localStorage.getItem('si_token');
 
@@ -464,7 +727,7 @@
         return;
       }
 
-      showBanner(`Triggering ${mode} on GitHub Actions... Please wait ~45 seconds then click Refresh.`, 'info');
+      showBanner(`Triggering ${mode} on GitHub Actions... Tracking live scan status.`, 'info');
       try {
         const resp = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/stockintel_v4.yml/dispatches`, {
           method: 'POST',
@@ -479,8 +742,10 @@
           })
         });
         if (resp.status === 204) {
-          showBanner(`Cloud workflow triggered (${mode})! Auto-refreshing in 50s...`, 'success');
-          setTimeout(() => loadDashboard(true), 50000);
+          waitingForDataPublish = true;
+          prevScanTimestamp = appData?.summary?.ist_time_str || null;
+          showBanner(`Cloud workflow triggered (${mode})! Detecting live run in ~5s...`, 'success');
+          setTimeout(() => checkLiveWorkflowStatus(true), 4500);
         } else {
           const errText = await resp.text();
           showBanner(`GitHub API error (${resp.status}): Check repo name & Actions Read/Write permission.`, 'error');
@@ -495,7 +760,7 @@
       window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));
     }
 
-    loadDashboard(false);
+    loadDashboard(false).then(() => checkLiveWorkflowStatus(false));
   </script>
 </body>
 </html>
