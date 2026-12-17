@@ -138,6 +138,39 @@ class DatabaseManager:
         finally:
             conn.close()
 
+    def get_today_scan_count(self, today_date_label: str) -> int:
+        """Return number of scans already recorded today (IST date label, e.g. '17 Dec 2026')."""
+        conn = self.get_connection()
+        if not conn:
+            return 0
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT COUNT(*) FROM scan_runs WHERE ist_time_str LIKE %s;",
+                    (f"{today_date_label}%",),
+                )
+                row = cur.fetchone()
+                return int(row[0]) if row else 0
+        except Exception as exc:
+            print(f"[DB WARNING] Failed counting today's scans: {exc}")
+            return 0
+        finally:
+            conn.close()
+
+    def get_total_scan_count(self) -> int:
+        conn = self.get_connection()
+        if not conn:
+            return 0
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM scan_runs;")
+                row = cur.fetchone()
+                return int(row[0]) if row else 0
+        except Exception:
+            return 0
+        finally:
+            conn.close()
+
     def load_paper_trades(self) -> list:
         conn = self.get_connection()
         if not conn:
@@ -177,6 +210,8 @@ class DatabaseManager:
                         ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                         ON CONFLICT (trade_id) DO UPDATE SET
                             current_price = EXCLUDED.current_price,
+                            stop_loss = EXCLUDED.stop_loss,
+                            target_price = EXCLUDED.target_price,
                             pnl = EXCLUDED.pnl,
                             pnl_pct = EXCLUDED.pnl_pct,
                             status = EXCLUDED.status,
