@@ -2,9 +2,13 @@ import io
 import os
 import time
 import random
+from datetime import datetime, timedelta
+import pytz
 import requests
 import pandas as pd
 import yfinance as yf
+
+IST = pytz.timezone("Asia/Kolkata")
 
 NSE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -132,34 +136,120 @@ BOND_DEBT_INSTRUMENTS = [
 ]
 
 
+def _normalize_single_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Safely flatten MultiIndex columns returned by newer yfinance versions."""
+    if df is None or df.empty:
+        return pd.DataFrame()
+    out = df.copy()
+    if isinstance(out.columns, pd.MultiIndex):
+        ohlcv_keys = {"Open", "High", "Low", "Close", "Volume"}
+        lvl0 = set(map(str, out.columns.get_level_values(0)))
+        lvl1 = set(map(str, out.columns.get_level_values(1)))
+        if len(ohlcv_keys & lvl0) >= 3:
+            out.columns = out.columns.get_level_values(0)
+        elif len(ohlcv_keys & lvl1) >= 3:
+            out.columns = out.columns.get_level_values(1)
+        else:
+            out.columns = [c[0] if isinstance(c, tuple) else c for c in out.columns]
+    out = out.loc[:, ~out.columns.duplicated()]
+    required = {"High", "Low", "Close", "Volume"}
+    if not required.issubset(set(out.columns)):
+        return pd.DataFrame()
+    return out.dropna(subset=["Close"])
+
+
 class MarketDataFeed:
     def __init__(self):
         self.session = requests.Session()
         self.session.headers.update(NSE_HEADERS)
 
+    def _parse_nse_csv(self, csv_text: str) -> list:
+        df = pd.read_csv(io.StringIO(csv_text))
+        records = []
+        for _, row in df.iterrows():
+            sym = str(row.get("Symbol", "")).strip()
+            if not sym or sym.lower() == "nan" or "DUMMY" in sym.upper():
+                continue
+            name = str(row.get("Company Name", sym)).strip()
+            sector = str(row.get("Industry", "Equity")).strip()
+            records.append((sym, name, sector))
+        return records
+
     def fetch_nifty500_universe(self, max_symbols: int = 250) -> list:
-        urls = [
-            "https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv",
-            "https://archives.nseindia.com/content/indices/ind_nifty500list.csv",
+        """
+        Fixed A-Z Coverage:
+        1. Loads Nifty 200 (full A-Z top 200 large+midcap leaders) first.
+        2. Supplements with evenly distributed A-Z Nifty 500 midcaps up to max_symbols.
+        3. Guarantees all liquid A-Z core giants (RELIANCE, TCS, SBIN, TITAN, TRENT, etc.) are included.
+        """
+        selected = []
+        seen = set()
+
+        def add_record(rec):
+            sym = rec[0]
+            if sym not in seen:
+                seen.add(sym)
+                selected.append(rec)
+
+        nifty200_urls = [
+            "https://www.niftyindices.com/IndexConstituent/ind_nifty200list.csv",
+            "https://archives.nseindia.com/content/indices/ind_nifty200list.csv",
         ]
-        for url in urls:
+        n200_records = []
+        for url in nifty200_urls:
             try:
                 resp = self.session.get(url, timeout=12)
                 if resp.status_code == 200 and "Symbol" in resp.text:
-                    df = pd.read_csv(io.StringIO(resp.text))
-                    records = []
-                    for _, row in df.iterrows():
-                        sym = str(row.get("Symbol", "")).strip()
-                        if not sym or sym == "nan" or "DUMMY" in sym.upper():
-                            continue
-                        name = str(row.get("Company Name", sym)).strip()
-                        sector = str(row.get("Industry", "Equity")).strip()
-                        records.append((sym, name, sector))
-                    if len(records) >= 100:
-                        print(f"[FEED] Loaded {len(records)} Nifty 500 symbols from NSE (scanning top {min(len(records), max_symbols)}).")
-                        return records[:max_symbols]
+                    n200_records = self._parse_nse_csv(resp.text)
+                    if len(n200_records) >= 100:
+                        break
             except Exception as exc:
-                print(f"[FEED WARNING] NSE CSV fetch failed ({url}): {exc}")
+                print(f"[FEED INFO] Nifty 200 CSV fallback ({url}): {exc}")
+
+        nifty500_urls = [
+            "https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv",
+            "https://archives.nseindia.com/content/indices/ind_nifty500list.csv",
+        ]
+        n500_records = []
+        for url in nifty500_urls:
+            try:
+                resp = self.session.get(url, timeout=12)
+                if resp.status_code == 200 and "Symbol" in resp.text:
+                    n500_records = self._parse_nse_csv(resp.text)
+                    if len(n500_records) >= 200:
+                        break
+            except Exception as exc:
+                print(f"[FEED WARNING] Nifty 500 CSV fetch failed ({url}): {exc}")
+
+        n500_meta = {r[0]: r for r in n500_records}
+
+        for rec in FALLBACK_UNIVERSE:
+            add_record(n500_meta.get(rec[0], rec))
+
+        for rec in n200_records:
+            if len(selected) >= max_symbols:
+                break
+            add_record(rec)
+
+        remaining_n500 = [r for r in n500_records if r[0] not in seen]
+        slots_left = max(0, max_symbols - len(selected))
+        if slots_left > 0 and remaining_n500:
+            if len(remaining_n500) <= slots_left:
+                for rec in remaining_n500:
+                    add_record(rec)
+            else:
+                step = len(remaining_n500) / float(slots_left)
+                for i in range(slots_left):
+                    idx = min(len(remaining_n500) - 1, int(i * step))
+                    add_record(remaining_n500[idx])
+
+        if selected:
+            first_letters = sorted({r[0][0].upper() for r in selected if r[0]})
+            print(
+                f"[FEED] Loaded {len(selected)} A-Z NSE liquid symbols "
+                f"(N200: {len(n200_records)}, N500: {len(n500_records)}, Letters: {first_letters[0]}..{first_letters[-1]})."
+            )
+            return selected[:max_symbols]
 
         print(f"[FEED] Using built-in resilient Nifty 100 liquid universe ({len(FALLBACK_UNIVERSE)} symbols).")
         return FALLBACK_UNIVERSE
@@ -185,25 +275,39 @@ class MarketDataFeed:
         return {"fii_net_cr": 0.0, "dii_net_cr": 0.0}
 
     def fetch_nse_delivery_map(self) -> dict:
-        delivery_map = {}
-        try:
-            url = "https://archives.nseindia.com/archives/equities/mto/MTO_" + time.strftime("%d%m%Y") + ".DAT"
-            resp = self.session.get(url, timeout=8)
-            if resp.status_code == 200:
-                for line in resp.text.splitlines():
-                    parts = line.split(",")
-                    if len(parts) >= 7 and parts[0].strip() == "20":
-                        sym = parts[2].strip()
-                        try:
-                            deliv_pct = float(parts[6].strip())
-                            delivery_map[sym] = deliv_pct
-                        except ValueError:
-                            pass
-        except Exception:
-            pass
-        return delivery_map
+        """
+        Fixed Market-Hours MTO Delivery Fetch:
+        Uses IST date and falls back to the most recent trading day (up to 5 days back)
+        because NSE publishes today's MTO file only after ~6:30 PM IST.
+        """
+        now_ist = datetime.now(IST)
+        for days_back in range(0, 6):
+            target_dt = now_ist - timedelta(days=days_back)
+            if target_dt.weekday() >= 5:
+                continue
+            date_tag = target_dt.strftime("%d%m%Y")
+            url = f"https://archives.nseindia.com/archives/equities/mto/MTO_{date_tag}.DAT"
+            try:
+                resp = self.session.get(url, timeout=8)
+                if resp.status_code == 200 and "20," in resp.text:
+                    delivery_map = {}
+                    for line in resp.text.splitlines():
+                        parts = line.split(",")
+                        if len(parts) >= 7 and parts[0].strip() == "20":
+                            sym = parts[2].strip()
+                            try:
+                                delivery_map[sym] = round(float(parts[6].strip()), 1)
+                            except ValueError:
+                                pass
+                    if len(delivery_map) >= 100:
+                        print(f"[FEED] Loaded real NSE delivery % for {len(delivery_map)} stocks (MTO_{date_tag}).")
+                        return delivery_map
+            except Exception:
+                continue
+        print("[FEED INFO] NSE MTO delivery archive unavailable; using volume-based estimate.")
+        return {}
 
-    def download_batch_ohlcv(self, symbols: list, period: str = "3mo", interval: str = "1d") -> dict:
+    def download_batch_ohlcv(self, symbols: list, period: str = "1y", interval: str = "1d") -> dict:
         ns_symbols = [f"{s}.NS" for s in symbols]
         chunk_size = 50
         ohlcv_map = {}
@@ -226,16 +330,18 @@ class MarketDataFeed:
 
                     if len(chunk) == 1:
                         sym_clean = chunk[0].replace(".NS", "")
-                        df_single = raw.dropna(how="all")
-                        if not df_single.empty:
-                            ohlcv_map[sym_clean] = df_single
+                        sub = raw[chunk[0]] if (isinstance(raw.columns, pd.MultiIndex) and chunk[0] in raw.columns.get_level_values(0)) else raw
+                        norm = _normalize_single_df(sub)
+                        if not norm.empty and len(norm) >= 15:
+                            ohlcv_map[sym_clean] = norm
                     else:
+                        lvl0 = set(raw.columns.get_level_values(0)) if isinstance(raw.columns, pd.MultiIndex) else set()
                         for ticker in chunk:
                             sym_clean = ticker.replace(".NS", "")
-                            if ticker in raw.columns.get_level_values(0):
-                                sub = raw[ticker].dropna(how="all")
-                                if not sub.empty and len(sub) >= 15:
-                                    ohlcv_map[sym_clean] = sub
+                            if ticker in lvl0:
+                                norm = _normalize_single_df(raw[ticker])
+                                if not norm.empty and len(norm) >= 15:
+                                    ohlcv_map[sym_clean] = norm
                     break
                 except Exception as exc:
                     wait_s = (1.8 ** attempt) + random.uniform(0.3, 1.0)
@@ -243,6 +349,6 @@ class MarketDataFeed:
                     time.sleep(wait_s)
 
             if idx + chunk_size < len(ns_symbols):
-                time.sleep(random.uniform(0.8, 1.5))
+                time.sleep(random.uniform(0.6, 1.2))
 
         return ohlcv_map
