@@ -1,8 +1,8 @@
 {
   "summary": {
     "app_version": "StockIntel Auto v4.1 Pro",
-    "ist_time_str": "17 Dec 2026, 04:03 PM IST",
-    "market_status": "POST_MARKET_EOD",
+    "ist_time_str": "17 Dec 2026, 04:26 PM IST",
+    "market_status": "AFTER_HOURS",
     "ai_mode": "Gemini Dual (Bull + Bear)",
     "db_connected": true,
     "universe_count": 250,
