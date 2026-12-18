@@ -314,6 +314,10 @@
     let pollTimer = null;
     let waitingForDataPublish = false;
     let prevScanTimestamp = null;
+    let dispatchStartedAt = null;
+    let dispatchBaselineRunId = null;
+    let latestWorkflowRunId = null;
+    const RUN_DETECTION_TIMEOUT_MS = 5 * 60 * 1000;
 
     function fmtINR(val) {
       const num = Number(val || 0);
@@ -365,13 +369,14 @@
       const elapsedSec = Math.max(0, Math.floor((Date.now() - new Date(startIso).getTime()) / 1000));
       const estTotal = Math.max(45, Math.round(avgWorkflowDurationSec));
       const remaining = estTotal - elapsedSec;
+      const isQueued = ['requested', 'queued', 'waiting', 'pending'].includes(activeRun.status);
 
       const etaEl = document.getElementById('liveScanEta');
       const pillText = document.getElementById('scanLivePillText');
 
-      if (activeRun.status === 'queued') {
+      if (isQueued) {
         etaEl.textContent = `Queued (${fmtDuration(elapsedSec)}) | Avg scan: ~${fmtDuration(estTotal)}`;
-        pillText.textContent = 'QUEUED...';
+        pillText.textContent = activeRun.status === 'queued' ? 'QUEUED...' : 'STARTING...';
       } else if (remaining > 5) {
         etaEl.textContent = `Elapsed: ${fmtDuration(elapsedSec)} | Est. ~${fmtDuration(remaining)} left`;
         pillText.textContent = `SCANNING (~${fmtDuration(remaining)} left)`;
@@ -392,7 +397,9 @@
         pill.classList.remove('hidden');
         const triggerLabel = run.event === 'schedule' ? 'Scheduled 30-Min Market Scan' : 'Manual Cloud Scan';
         document.getElementById('liveScanTitle').textContent =
-          run.status === 'queued' ? `${triggerLabel} Queued...` : `${triggerLabel} in Progress...`;
+          ['requested', 'queued', 'waiting', 'pending'].includes(run.status)
+            ? `${triggerLabel} Starting...`
+            : `${triggerLabel} in Progress...`;
         document.getElementById('liveScanAvgNote').textContent =
           `Typical full run takes ~${fmtDuration(avgWorkflowDurationSec)} • Auto-updates on completion`;
 
@@ -430,13 +437,25 @@
           { headers, cache: 'no-store' }
         );
         if (!res.ok) {
-          if (force) showBanner(`Could not check GitHub workflow status (HTTP ${res.status}). Retrying shortly.`, 'error');
-          scheduleNextPoll(90000);
+          if (force || dispatchStartedAt !== null) {
+            showBanner(`Could not check GitHub workflow status (HTTP ${res.status}). Retrying shortly.`, 'error');
+          }
+          scheduleNextPoll(dispatchStartedAt !== null ? 10000 : 90000);
           return;
         }
         const json = await res.json();
         const runs = json.workflow_runs || [];
+        if (runs.length) {
+          latestWorkflowRunId = Math.max(
+            latestWorkflowRunId || 0,
+            ...runs.map(run => Number(run.id) || 0)
+          );
+        }
         if (!runs.length) {
+          if (dispatchStartedAt !== null) {
+            keepDispatchVisibleOrTimeout();
+            return;
+          }
           scheduleNextPoll(token ? 25000 : 75000);
           return;
         }
@@ -451,7 +470,37 @@
           );
         }
 
-        const running = runs.find(r => r.status === 'in_progress' || r.status === 'queued');
+        let requestedRun = null;
+        if (dispatchStartedAt !== null) {
+          requestedRun = runs.find(run =>
+            run.event === 'workflow_dispatch'
+            && Number(run.id) > (dispatchBaselineRunId || 0)
+            && Date.parse(run.created_at) >= dispatchStartedAt - 30000
+          );
+          if (!requestedRun) {
+            keepDispatchVisibleOrTimeout();
+            return;
+          }
+          if (requestedRun.status === 'completed' && requestedRun.conclusion !== 'success') {
+            dispatchStartedAt = null;
+            dispatchBaselineRunId = null;
+            waitingForDataPublish = false;
+            setLiveScanningUI(null);
+            showBanner(`Scan failed (${requestedRun.conclusion || 'unknown result'}). Open GitHub Actions for details.`, 'error');
+            scheduleNextPoll(token ? 25000 : 75000);
+            return;
+          }
+          if (requestedRun.status === 'completed') {
+            dispatchStartedAt = null;
+            dispatchBaselineRunId = null;
+          }
+        }
+
+        const isActive = run =>
+          ['requested', 'queued', 'waiting', 'pending', 'in_progress'].includes(run.status);
+        const running = requestedRun
+          ? (isActive(requestedRun) ? requestedRun : null)
+          : runs.find(isActive);
         if (running) {
           waitingForDataPublish = true;
           prevScanTimestamp = appData?.summary?.ist_time_str || prevScanTimestamp;
@@ -479,9 +528,32 @@
           scheduleNextPoll(token ? 25000 : 75000);
         }
       } catch (err) {
-        if (force) showBanner('Could not check GitHub workflow status. Retrying shortly.', 'error');
-        scheduleNextPoll(90000);
+        if (force || dispatchStartedAt !== null) {
+          showBanner('Could not check GitHub workflow status. Retrying shortly.', 'error');
+        }
+        scheduleNextPoll(dispatchStartedAt !== null ? 10000 : 90000);
       }
+    }
+
+    function keepDispatchVisibleOrTimeout() {
+      if (dispatchStartedAt === null) return;
+      if (Date.now() - dispatchStartedAt >= RUN_DETECTION_TIMEOUT_MS) {
+        dispatchStartedAt = null;
+        dispatchBaselineRunId = null;
+        waitingForDataPublish = false;
+        setLiveScanningUI(null);
+        showBanner('GitHub accepted the scan request, but no workflow run appeared. Check Actions and repository permissions.', 'error');
+        scheduleNextPoll(25000);
+        return;
+      }
+
+      setLiveScanningUI({
+        status: 'queued',
+        event: 'workflow_dispatch',
+        created_at: new Date(dispatchStartedAt).toISOString(),
+      });
+      showBanner('Scan request accepted. Waiting for GitHub Actions to start...', 'info');
+      scheduleNextPoll(5000);
     }
 
     function scheduleNextPoll(ms) {
@@ -997,7 +1069,14 @@
         return;
       }
 
-      showBanner(`Triggering ${mode} on GitHub Actions... Tracking live scan status.`, 'info');
+      dispatchStartedAt = Date.now();
+      dispatchBaselineRunId = latestWorkflowRunId;
+      setLiveScanningUI({
+        status: 'requested',
+        event: 'workflow_dispatch',
+        created_at: new Date(dispatchStartedAt).toISOString(),
+      });
+      showBanner(`Requesting ${mode} on GitHub Actions...`, 'info');
       try {
         const resp = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/stockintel_v4.yml/dispatches`, {
           method: 'POST',
@@ -1014,14 +1093,34 @@
         if (resp.status === 204) {
           waitingForDataPublish = true;
           prevScanTimestamp = appData?.summary?.ist_time_str || null;
-          showBanner(`Cloud workflow triggered (${mode})! Detecting live run in ~5s...`, 'success');
-          setTimeout(() => checkLiveWorkflowStatus(true), 4500);
+          setLiveScanningUI({
+            status: 'queued',
+            event: 'workflow_dispatch',
+            created_at: new Date(dispatchStartedAt).toISOString(),
+          });
+          showBanner(`Cloud workflow triggered (${mode})! Waiting for GitHub Actions...`, 'success');
+          scheduleNextPoll(3000);
         } else {
+          dispatchStartedAt = null;
+          dispatchBaselineRunId = null;
           const errText = await resp.text();
-          showBanner(`GitHub API error (${resp.status}): Check repo name & Actions Read/Write permission.`, 'error');
+          let errorMessage = '';
+          try {
+            errorMessage = JSON.parse(errText).message || '';
+          } catch (parseError) {
+            errorMessage = errText.slice(0, 180);
+          }
+          setLiveScanningUI(null);
+          showBanner(
+            `GitHub could not start the scan (HTTP ${resp.status}). ${errorMessage || 'Check repository and Actions permissions.'}`,
+            'error'
+          );
           console.error(errText);
         }
       } catch (e) {
+        dispatchStartedAt = null;
+        dispatchBaselineRunId = null;
+        setLiveScanningUI(null);
         showBanner('Network error triggering GitHub workflow: ' + e.message, 'error');
       }
     }
