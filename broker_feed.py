@@ -158,6 +158,18 @@ def _normalize_single_df(df: pd.DataFrame) -> pd.DataFrame:
     return out.dropna(subset=["Close"])
 
 
+def extract_ticker_ohlcv(df: pd.DataFrame, ticker: str, allow_single: bool = False) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame()
+    if not isinstance(df.columns, pd.MultiIndex):
+        return df if allow_single else pd.DataFrame()
+
+    for level in range(df.columns.nlevels):
+        if ticker in df.columns.get_level_values(level):
+            return df.xs(ticker, axis=1, level=level, drop_level=True)
+    return df if allow_single else pd.DataFrame()
+
+
 class MarketDataFeed:
     def __init__(self):
         self.session = requests.Session()
@@ -281,6 +293,7 @@ class MarketDataFeed:
         because NSE publishes today's MTO file only after ~6:30 PM IST.
         """
         now_ist = datetime.now(IST)
+        last_error = "no valid MTO rows found"
         for days_back in range(0, 6):
             target_dt = now_ist - timedelta(days=days_back)
             if target_dt.weekday() >= 5:
@@ -289,22 +302,30 @@ class MarketDataFeed:
             url = f"https://archives.nseindia.com/archives/equities/mto/MTO_{date_tag}.DAT"
             try:
                 resp = self.session.get(url, timeout=8)
-                if resp.status_code == 200 and "20," in resp.text:
-                    delivery_map = {}
-                    for line in resp.text.splitlines():
-                        parts = line.split(",")
-                        if len(parts) >= 7 and parts[0].strip() == "20":
-                            sym = parts[2].strip()
-                            try:
-                                delivery_map[sym] = round(float(parts[6].strip()), 1)
-                            except ValueError:
-                                pass
-                    if len(delivery_map) >= 100:
-                        print(f"[FEED] Loaded real NSE delivery % for {len(delivery_map)} stocks (MTO_{date_tag}).")
-                        return delivery_map
-            except Exception:
-                continue
-        print("[FEED INFO] NSE MTO delivery archive unavailable; using volume-based estimate.")
+                if resp.status_code != 200:
+                    last_error = f"HTTP {resp.status_code} for MTO_{date_tag}"
+                    continue
+                if "20," not in resp.text:
+                    last_error = f"no equity records in MTO_{date_tag}"
+                    continue
+
+                delivery_map = {}
+                for line in resp.text.splitlines():
+                    parts = line.split(",")
+                    if len(parts) < 7 or parts[0].strip() != "20":
+                        continue
+                    sym = parts[2].strip()
+                    try:
+                        delivery_map[sym] = round(float(parts[6].strip()), 1)
+                    except ValueError:
+                        continue
+                if delivery_map:
+                    print(f"[FEED] Loaded real NSE delivery % for {len(delivery_map)} stocks (MTO_{date_tag}).")
+                    return delivery_map
+                last_error = f"no parseable equity rows in MTO_{date_tag}"
+            except requests.RequestException as exc:
+                last_error = f"MTO_{date_tag} request failed: {exc}"
+        print(f"[FEED INFO] NSE MTO unavailable ({last_error}); using volume-based estimate.")
         return {}
 
     def download_batch_ohlcv(self, symbols: list, period: str = "1y", interval: str = "1d") -> dict:
@@ -330,18 +351,17 @@ class MarketDataFeed:
 
                     if len(chunk) == 1:
                         sym_clean = chunk[0].replace(".NS", "")
-                        sub = raw[chunk[0]] if (isinstance(raw.columns, pd.MultiIndex) and chunk[0] in raw.columns.get_level_values(0)) else raw
+                        sub = extract_ticker_ohlcv(raw, chunk[0], allow_single=True)
                         norm = _normalize_single_df(sub)
                         if not norm.empty and len(norm) >= 15:
                             ohlcv_map[sym_clean] = norm
-                    else:
-                        lvl0 = set(raw.columns.get_level_values(0)) if isinstance(raw.columns, pd.MultiIndex) else set()
+                    elif isinstance(raw.columns, pd.MultiIndex):
                         for ticker in chunk:
                             sym_clean = ticker.replace(".NS", "")
-                            if ticker in lvl0:
-                                norm = _normalize_single_df(raw[ticker])
-                                if not norm.empty and len(norm) >= 15:
-                                    ohlcv_map[sym_clean] = norm
+                            sub = extract_ticker_ohlcv(raw, ticker)
+                            norm = _normalize_single_df(sub)
+                            if not norm.empty and len(norm) >= 15:
+                                ohlcv_map[sym_clean] = norm
                     break
                 except Exception as exc:
                     wait_s = (1.8 ** attempt) + random.uniform(0.3, 1.0)

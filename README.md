@@ -9,10 +9,13 @@ Zero-cost, 24/7 cloud-automated Nifty 500 market intelligence & paper-trading en
 - **`docs/index.html`**: Uncluttered live dashboard hosted free on GitHub Pages with **Scan Now** and trade **Close** controls.
 - **`.github/workflows/stockintel_v4.yml`**: Automated 30-minute cron schedule during NSE market hours (Mon–Fri, 9:15 AM – 3:45 PM IST).
 
+Paper-trading available cash is starting capital plus realized P&L minus open-trade cost basis; unrealized P&L affects equity, not spendable cash. New trades are skipped if their actual order cost would breach the cash reserve or exceed the per-trade allocation.
+
 ## Quick Setup
 1. Add Repository Secrets (`Settings → Secrets and variables → Actions`):
    - `DATABASE_URL` (Neon PostgreSQL connection string)
    - `GEMINI_API_KEY` (Google AI Studio free key)
    - `GROQ_API_KEY` *(Optional — engine auto-switches to Gemini Dual mode if omitted)*
+   - Gemini uses `gemini-3.5-flash-lite` with `gemini-3.6-flash` as its backup; scan-level API failure counts are written to `docs/data.json`.
 2. Enable GitHub Pages (`Settings → Pages → Branch: main / Folder: /docs`).
 3. Go to **Actions → StockIntel Auto v4 Pro → Run workflow** to execute your first scan!

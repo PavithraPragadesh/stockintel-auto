@@ -15,7 +15,13 @@ from datetime import datetime, date
 import pytz
 
 from db_manager import DatabaseManager
-from broker_feed import MarketDataFeed, SIP_ETF_INSTRUMENTS, BOND_DEBT_INSTRUMENTS
+from broker_feed import (
+    MarketDataFeed,
+    SIP_ETF_INSTRUMENTS,
+    BOND_DEBT_INSTRUMENTS,
+    _normalize_single_df,
+    extract_ticker_ohlcv,
+)
 
 IST = pytz.timezone("Asia/Kolkata")
 INITIAL_CAPITAL = 100000.0
@@ -217,16 +223,10 @@ def fetch_intraday_15m_timing(symbols: list) -> dict:
         for ticker in ns_tickers:
             sym = ticker.replace(".NS", "")
             try:
-                if len(ns_tickers) == 1:
-                    sub = raw[ticker] if (isinstance(raw.columns, pd.MultiIndex) and ticker in raw.columns.get_level_values(0)) else raw
-                else:
-                    sub = raw[ticker] if (isinstance(raw.columns, pd.MultiIndex) and ticker in raw.columns.get_level_values(0)) else None
-                if sub is None or sub.empty:
+                sub = extract_ticker_ohlcv(raw, ticker, allow_single=len(ns_tickers) == 1)
+                sub = _normalize_single_df(sub)
+                if sub.empty:
                     continue
-                if isinstance(sub.columns, pd.MultiIndex):
-                    sub = sub.copy()
-                    sub.columns = sub.columns.get_level_values(0)
-                sub = sub.dropna(subset=["Close"])
                 if len(sub) < 4:
                     continue
 
@@ -269,7 +269,8 @@ def fetch_intraday_15m_timing(symbols: list) -> dict:
                     "vwap_15m": round(vwap_15m, 2),
                     "fade_from_high_pct": round(fade_pct, 2),
                 }
-            except Exception:
+            except (KeyError, ValueError, TypeError, IndexError) as exc:
+                print(f"[15M TIMING WARNING] Could not process {sym}: {exc}")
                 continue
     except Exception as exc:
         print(f"[15M TIMING INFO] Batch 15m check skipped: {exc}")
@@ -596,7 +597,8 @@ def compute_dynamic_etf_signal(sym: str, name: str, sector: str, ind: dict, vix_
         "stop_loss": round(ltp * 0.94, 2),
         "bull_thesis": thesis,
         "bear_risk": risk,
-        "ai_verified": True,
+        "ai_verified": False,
+        "ai_source": "rule_based",
     }
 
 
@@ -664,7 +666,8 @@ def compute_dynamic_bond_signal(sym: str, name: str, sector: str, df, vix_val, b
         "stop_loss": round(ltp * 0.985, 2),
         "bull_thesis": f"Sovereign T-Bill/G-Sec capital shield (~6.8% annualized yield); useful when breadth is {breadth_regime}.",
         "bear_risk": "Designed for 1M+ idle cash parking, not short-term trading gains.",
-        "ai_verified": True,
+        "ai_verified": False,
+        "ai_source": "rule_based",
     }
 
 
@@ -672,13 +675,15 @@ def extract_json_object(text: str) -> dict:
     if not text:
         return {}
     cleaned = re.sub(r"```(?:json)?", "", text, flags=re.IGNORECASE).replace("```", "").strip()
-    match = re.search(r"\{[\s\S]*\}", cleaned)
-    if not match:
-        return {}
-    try:
-        return json.loads(match.group(0))
-    except Exception:
-        return {}
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"\{", cleaned):
+        try:
+            parsed, _ = decoder.raw_decode(cleaned[match.start():])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return {}
 
 
 class MultiAgentDebateEngine:
@@ -687,6 +692,7 @@ class MultiAgentDebateEngine:
         self.gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
         self.live_calls = 0
         self.fallback_calls = 0
+        self.failure_counts = {}
         if self.groq_key and self.gemini_key:
             self.mode = "Groq (Bull) + Gemini (Bear)"
         elif self.gemini_key:
@@ -695,6 +701,9 @@ class MultiAgentDebateEngine:
             self.mode = "Groq Dual (Bull + Bear)"
         else:
             self.mode = "Quant + ML Fallback"
+
+    def _record_failure(self, reason: str):
+        self.failure_counts[reason] = self.failure_counts.get(reason, 0) + 1
 
     def _call_groq(self, prompt: str) -> dict:
         if not self.groq_key:
@@ -733,21 +742,19 @@ class MultiAgentDebateEngine:
 
     def _call_gemini(self, prompt: str) -> dict:
         if not self.gemini_key:
+            self._record_failure("gemini_key_missing")
             return {}
         model_configs = [
             (
-                "gemini-2.5-flash",
+                "gemini-3.5-flash-lite",
                 {
-                    "temperature": 0.25,
                     "maxOutputTokens": 1024,
                     "responseMimeType": "application/json",
-                    "thinkingConfig": {"thinkingBudget": 0},
                 },
             ),
             (
-                "gemini-2.0-flash",
+                "gemini-3.6-flash",
                 {
-                    "temperature": 0.25,
                     "maxOutputTokens": 700,
                     "responseMimeType": "application/json",
                 },
@@ -756,10 +763,13 @@ class MultiAgentDebateEngine:
         for model, gen_cfg in model_configs:
             for attempt in range(2):
                 try:
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={self.gemini_key}"
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
                     resp = requests.post(
                         url,
-                        headers={"Content-Type": "application/json"},
+                        headers={
+                            "Content-Type": "application/json",
+                            "x-goog-api-key": self.gemini_key,
+                        },
                         json={
                             "contents": [{"parts": [{"text": prompt}]}],
                             "generationConfig": gen_cfg,
@@ -768,19 +778,39 @@ class MultiAgentDebateEngine:
                     )
                     if resp.status_code == 200:
                         data = resp.json()
-                        parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                        candidates = data.get("candidates") or []
+                        if not candidates:
+                            self._record_failure("gemini_empty_candidates")
+                            block_reason = data.get("promptFeedback", {}).get("blockReason", "none")
+                            print(f"[AI WARNING] Gemini ({model}) returned no candidates; blockReason={block_reason}.")
+                            break
+                        candidate = candidates[0]
+                        parts = candidate.get("content", {}).get("parts", [])
                         text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
                         parsed = extract_json_object(text)
                         if parsed:
                             return parsed
+                        self._record_failure("gemini_invalid_json")
+                        finish_reason = candidate.get("finishReason", "unknown")
+                        print(f"[AI WARNING] Gemini ({model}) returned no JSON object; finishReason={finish_reason}.")
+                        break
                     elif resp.status_code == 429 and attempt == 0:
+                        self._record_failure("gemini_http_429")
                         print(f"[AI INFO] Gemini ({model}) 429 rate-limit; cooling 4s before retry...")
                         time.sleep(4.0)
                         continue
                     else:
+                        self._record_failure(f"gemini_http_{resp.status_code}")
                         print(f"[AI WARNING] Gemini ({model}) HTTP {resp.status_code}: {resp.text[:180]}")
-                except Exception as exc:
+                        break
+                except requests.RequestException as exc:
+                    self._record_failure("gemini_request_exception")
                     print(f"[AI WARNING] Gemini ({model}) call failed: {exc}")
+                    break
+                except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+                    self._record_failure("gemini_response_parse_exception")
+                    print(f"[AI WARNING] Gemini ({model}) response could not be parsed: {exc}")
+                    break
                 break
         return {}
 
@@ -865,7 +895,21 @@ class MultiAgentDebateEngine:
                 bear_res = combined
             time.sleep(1.1)  # Respect free-tier RPM cleanly
 
-        used_live_ai = bool(bull_res) or bool(bear_res)
+        def valid_live_score(response: dict, key: str, minimum: int, maximum: int):
+            try:
+                score = int(float(response[key]))
+            except (KeyError, TypeError, ValueError, OverflowError):
+                return None
+            return score if minimum <= score <= maximum else None
+
+        live_bull_score = valid_live_score(bull_res, "bull_score", 35, 92)
+        live_bear_score = valid_live_score(bear_res, "bear_score", 22, 92)
+        used_live_ai = live_bull_score is not None or live_bear_score is not None
+        fully_live_ai = live_bull_score is not None and live_bear_score is not None
+        if (bull_res or bear_res) and not used_live_ai:
+            self._record_failure("ai_invalid_score_payload")
+        elif (live_bull_score is None) != (live_bear_score is None):
+            self._record_failure("ai_partial_score_payload")
         if used_live_ai:
             self.live_calls += 1
         else:
@@ -874,13 +918,13 @@ class MultiAgentDebateEngine:
         default_bull = min(78, max(45, int(q_score * 0.6 + ml_p * 0.35)))
         default_bear = max(32, min(78, int(105 - q_score * 0.8 + (10 if rsi > 68 else 0) + (12 if red_flags else 0))))
 
-        bull_score = max(35, min(95, int(safe_float(bull_res.get("bull_score"), default_bull))))
-        bear_score = max(20, min(92, int(safe_float(bear_res.get("bear_score"), default_bear))))
+        bull_score = live_bull_score if live_bull_score is not None else default_bull
+        bear_score = live_bear_score if live_bear_score is not None else default_bear
 
         if red_flags:
             bear_score = max(bear_score, 72)
         if candidate.get("intraday_timing_passed") is False:
-            bear_score = max(bear_score, 54)
+            bear_score = max(bear_score, 65)
 
         bull_thesis = str(bull_res.get(
             "bull_thesis",
@@ -914,7 +958,12 @@ class MultiAgentDebateEngine:
             "verdict": verdict,
             "bull_thesis": bull_thesis,
             "bear_risk": bear_risk,
-            "ai_verified": used_live_ai,
+            "ai_verified": fully_live_ai,
+            "ai_source": (
+                "live_ai" if fully_live_ai
+                else "partial_ai" if used_live_ai
+                else "quant_fallback"
+            ),
         }
 
 
@@ -966,14 +1015,6 @@ def run_engine():
     trades = db.load_paper_trades() if db_ok else []
     if not trades:
         trades = prev_payload.get("paper_trades", []) if isinstance(prev_payload, dict) else []
-
-    if dispatch_mode == "close_trade" and target_close_id:
-        for t in trades:
-            if t["trade_id"] == target_close_id and t["status"] == "OPEN":
-                t["status"] = "CLOSED"
-                t["close_reason"] = "MANUAL_DASHBOARD_CLOSE"
-                t["closed_at"] = ist_str
-                print(f"[TRADE] Manually closed trade {target_close_id} ({t['symbol']}).")
 
     # India VIX Regime
     india_vix, vix_regime, vix_allow_buys, vix_size_mult = get_india_vix_regime()
@@ -1077,6 +1118,13 @@ def run_engine():
         pnl_pct = round(((latest_px - entry_px) / entry_px) * 100.0, 2) if entry_px > 0 else 0.0
         t["pnl"] = pnl
         t["pnl_pct"] = pnl_pct
+
+        if dispatch_mode == "close_trade" and t["trade_id"] == target_close_id:
+            t["status"] = "CLOSED"
+            t["close_reason"] = "MANUAL_DASHBOARD_CLOSE"
+            t["closed_at"] = ist_str
+            print(f"[TRADE] Manually closed trade {target_close_id} ({sym}) at ₹{latest_px}; P&L ₹{pnl}.")
+            continue
 
         if pnl_pct >= 5.0:
             trailed_sl = round(latest_px * 0.975, 2)
@@ -1310,7 +1358,11 @@ def run_engine():
                 "change_pct": s["change_pct"],
                 "score": int(s["final_score"]),
                 "verdict": s["verdict"],
-                "analysis_type": "AI + Quant",
+                "analysis_type": (
+                    "AI + Quant" if s["ai_source"] == "live_ai"
+                    else "Partial AI + Quant" if s["ai_source"] == "partial_ai"
+                    else "Fallback + Quant"
+                ),
                 "rsi": s["rsi"],
                 "volume_ratio": s["volume_ratio"],
                 "accum_ratio": s.get("accum_ratio", 1.0),
@@ -1380,7 +1432,7 @@ def run_engine():
         sector_counts[sec_key] = sector_counts.get(sec_key, 0) + 1
 
     current_invested = sum(safe_float(t.get("entry_price")) * int(safe_float(t.get("qty"))) for t in open_trades)
-    available_cash_now = (INITIAL_CAPITAL + total_pnl) - current_invested
+    available_cash_now = INITIAL_CAPITAL + realized_pnl - current_invested
 
     trades_opened_today = sum(1 for t in trades if str(t.get("opened_at", "")).startswith(today_date_label))
     circuit_breaker_active = (
@@ -1428,16 +1480,19 @@ def run_engine():
 
             base_alloc = 13000.0 if sig["final_score"] >= 85 else 10000.0
             alloc = round(base_alloc * max(0.4, min(1.0, regime_size_mult)), 2)
-            if (available_cash_now - alloc) < MIN_CASH_RESERVE:
-                print(f"[CASH SHIELD] Preserving ₹{MIN_CASH_RESERVE:,.0f} cash reserve (Available: ₹{available_cash_now:,.0f}).")
-                break
-
             entry_px_sig = safe_float(sig.get("entry_price"), 0.0)
             if entry_px_sig <= 0:
                 continue
 
-            qty = max(1, int(alloc // entry_px_sig))
+            qty = int(alloc // entry_px_sig)
+            if qty < 1:
+                print(f"[ALLOCATION] Skipped {sig['symbol']} — one share exceeds the ₹{alloc:,.0f} trade allocation.")
+                continue
             cost = round(qty * entry_px_sig, 2)
+            if (available_cash_now - cost) < MIN_CASH_RESERVE:
+                print(f"[CASH SHIELD] Preserving ₹{MIN_CASH_RESERVE:,.0f} cash reserve (Available: ₹{available_cash_now:,.0f}).")
+                continue
+
             new_trade = {
                 "trade_id": f"PT-{uuid.uuid4().hex[:6].upper()}",
                 "symbol": sig["symbol"],
@@ -1511,6 +1566,7 @@ def run_engine():
         "ai_mode": ai_engine.mode,
         "ai_live_calls": ai_engine.live_calls,
         "ai_fallback_calls": ai_engine.fallback_calls,
+        "ai_failure_counts": dict(ai_engine.failure_counts),
         "db_connected": db_ok,
         "universe_count": len(all_symbols),
         "stage1_passed": stage1_total,
@@ -1533,7 +1589,7 @@ def run_engine():
         "initial_capital": INITIAL_CAPITAL,
         "total_capital": total_capital,
         "invested_amount": invested_amount,
-        "available_cash": round(max(0.0, total_capital - invested_amount), 2),
+        "available_cash": round(INITIAL_CAPITAL + realized_pnl - invested_amount, 2),
         "realized_pnl": realized_pnl,
         "unrealized_pnl": unrealized_pnl,
         "total_pnl": total_pnl,

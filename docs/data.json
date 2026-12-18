@@ -39,7 +39,7 @@
     "initial_capital": 100000.0,
     "total_capital": 99919.2,
     "invested_amount": 80959.9,
-    "available_cash": 18959.3,
+    "available_cash": 19494.5,
     "realized_pnl": 454.4,
     "unrealized_pnl": -535.2,
     "total_pnl": -80.8,
@@ -91,7 +91,8 @@
       "verdict": "BUY",
       "bull_thesis": "RS 93 setup (Quant 98) with 1.59x accumulation, 2.04x volume (Fund 2/2 • P/E 57.5).",
       "bear_risk": "Watch 20D resistance (97% range), 15m timing (15m VWAP OK), and RSI 71.8.",
-      "ai_verified": false
+      "ai_verified": false,
+      "ai_source": "quant_fallback"
     },
     {
       "symbol": "NYKAA",
@@ -136,7 +137,8 @@
       "verdict": "BUY",
       "bull_thesis": "RS 84 setup (Quant 98) with 1.67x accumulation, 1.46x volume (Fund 3/3 • P/E 343.8).",
       "bear_risk": "Watch 20D resistance (94% range), 15m timing (15m VWAP OK), and RSI 63.21.",
-      "ai_verified": false
+      "ai_verified": false,
+      "ai_source": "quant_fallback"
     },
     {
       "symbol": "PWL",
@@ -181,7 +183,8 @@
       "verdict": "BUY",
       "bull_thesis": "RS 84 setup (Quant 96) with 3.27x accumulation, 0.66x volume (Fund 2/3 • P/E 498.8).",
       "bear_risk": "Watch 20D resistance (69% range), 15m timing (15m VWAP OK), and RSI 59.05.",
-      "ai_verified": false
+      "ai_verified": false,
+      "ai_source": "quant_fallback"
     },
     {
       "symbol": "INDUSINDBK",
@@ -222,7 +225,8 @@
       "verdict": "BUY",
       "bull_thesis": "RS 78 setup (Quant 97) with 0.92x accumulation, 2.32x volume (Fund 1/2 • P/E 25.8).",
       "bear_risk": "Watch 20D resistance (100% range), 15m timing (15m VWAP OK), and RSI 65.08.",
-      "ai_verified": false
+      "ai_verified": false,
+      "ai_source": "quant_fallback"
     },
     {
       "symbol": "ABB",
@@ -263,7 +267,8 @@
       "verdict": "BUY",
       "bull_thesis": "RS 76 setup (Quant 91) with 1.43x accumulation, 1.27x volume (Fund 2/2 • P/E 100.3).",
       "bear_risk": "Watch 20D resistance (68% range), 15m timing (15m VWAP OK), and RSI 62.33.",
-      "ai_verified": false
+      "ai_verified": false,
+      "ai_source": "quant_fallback"
     },
     {
       "symbol": "LT",
@@ -308,7 +313,8 @@
       "verdict": "BUY",
       "bull_thesis": "RS 73 setup (Quant 93) with 1.23x accumulation, 1.31x volume (Fund 3/3 • P/E 33.3).",
       "bear_risk": "Watch 20D resistance (87% range), 15m timing (15m VWAP OK), and RSI 69.71.",
-      "ai_verified": false
+      "ai_verified": false,
+      "ai_source": "quant_fallback"
     },
     {
       "symbol": "LGEINDIA",
@@ -353,7 +359,8 @@
       "verdict": "BUY",
       "bull_thesis": "RS 73 setup (Quant 96) with 1.75x accumulation, 0.42x volume (Fund 3/3 • P/E 63.0).",
       "bear_risk": "Watch 20D resistance (62% range), 15m timing (15m VWAP OK), and RSI 56.79.",
-      "ai_verified": false
+      "ai_verified": false,
+      "ai_source": "quant_fallback"
     },
     {
       "symbol": "GRANULES",
@@ -398,7 +405,8 @@
       "verdict": "BUY",
       "bull_thesis": "RS 71 setup (Quant 98) with 3.5x accumulation, 3.21x volume (Fund 2/3 • P/E 30.5).",
       "bear_risk": "Watch 20D resistance (70% range), 15m timing (Below 15m VWAP), and RSI 61.65.",
-      "ai_verified": false
+      "ai_verified": false,
+      "ai_source": "quant_fallback"
     },
     {
       "symbol": "NIFTYBEES",
@@ -428,7 +436,8 @@
       "stop_loss": 276.58,
       "bull_thesis": "Steady uptrend (above EMA20 ₹292.21); continue staggered SIP without lump-sum chasing.",
       "bear_risk": "Broad Nifty drawdown risk if global cues weaken (current 21D return +2.2%).",
-      "ai_verified": true
+      "ai_verified": false,
+      "ai_source": "rule_based"
     },
     {
       "symbol": "BANKBEES",
@@ -458,7 +467,8 @@
       "stop_loss": 622.33,
       "bull_thesis": "Steady uptrend (above EMA20 ₹654.93); continue staggered SIP without lump-sum chasing.",
       "bear_risk": "Broad Nifty drawdown risk if global cues weaken (current 21D return +3.3%).",
-      "ai_verified": true
+      "ai_verified": false,
+      "ai_source": "rule_based"
     },
     {
       "symbol": "LIQUIDBEES",
@@ -488,7 +498,8 @@
       "stop_loss": 984.99,
       "bull_thesis": "Sovereign T-Bill/G-Sec capital shield (~6.8% annualized yield); useful when breadth is NEUTRAL.",
       "bear_risk": "Designed for 1M+ idle cash parking, not short-term trading gains.",
-      "ai_verified": true
+      "ai_verified": false,
+      "ai_source": "rule_based"
     },
     {
       "symbol": "LTGILTBEES",
@@ -518,7 +529,8 @@
       "stop_loss": 29.46,
       "bull_thesis": "Sovereign T-Bill/G-Sec capital shield (~6.8% annualized yield); useful when breadth is NEUTRAL.",
       "bear_risk": "Designed for 1M+ idle cash parking, not short-term trading gains.",
-      "ai_verified": true
+      "ai_verified": false,
+      "ai_source": "rule_based"
     }
   ],
   "analyzed_50_80": [
@@ -853,7 +865,7 @@
       "change_pct": 4.28,
       "score": 75,
       "verdict": "BUY",
-      "analysis_type": "AI + Quant",
+      "analysis_type": "Fallback + Quant",
       "rsi": 71.8,
       "volume_ratio": 2.04,
       "accum_ratio": 1.59,
@@ -882,7 +894,7 @@
       "change_pct": 1.56,
       "score": 75,
       "verdict": "BUY",
-      "analysis_type": "AI + Quant",
+      "analysis_type": "Fallback + Quant",
       "rsi": 63.21,
       "volume_ratio": 1.46,
       "accum_ratio": 1.67,
@@ -911,7 +923,7 @@
       "change_pct": 2.13,
       "score": 75,
       "verdict": "BUY",
-      "analysis_type": "AI + Quant",
+      "analysis_type": "Fallback + Quant",
       "rsi": 59.05,
       "volume_ratio": 0.66,
       "accum_ratio": 3.27,
@@ -940,7 +952,7 @@
       "change_pct": 3.02,
       "score": 75,
       "verdict": "BUY",
-      "analysis_type": "AI + Quant",
+      "analysis_type": "Fallback + Quant",
       "rsi": 65.08,
       "volume_ratio": 2.32,
       "accum_ratio": 0.92,
@@ -969,7 +981,7 @@
       "change_pct": -0.43,
       "score": 75,
       "verdict": "BUY",
-      "analysis_type": "AI + Quant",
+      "analysis_type": "Fallback + Quant",
       "rsi": 62.33,
       "volume_ratio": 1.27,
       "accum_ratio": 1.43,
@@ -998,7 +1010,7 @@
       "change_pct": 0.81,
       "score": 75,
       "verdict": "BUY",
-      "analysis_type": "AI + Quant",
+      "analysis_type": "Fallback + Quant",
       "rsi": 69.71,
       "volume_ratio": 1.31,
       "accum_ratio": 1.23,
@@ -1027,7 +1039,7 @@
       "change_pct": 0.43,
       "score": 75,
       "verdict": "BUY",
-      "analysis_type": "AI + Quant",
+      "analysis_type": "Fallback + Quant",
       "rsi": 56.79,
       "volume_ratio": 0.42,
       "accum_ratio": 1.75,
@@ -1217,7 +1229,7 @@
       "change_pct": 2.62,
       "score": 73,
       "verdict": "BUY",
-      "analysis_type": "AI + Quant",
+      "analysis_type": "Fallback + Quant",
       "rsi": 61.65,
       "volume_ratio": 3.21,
       "accum_ratio": 3.5,
