@@ -79,9 +79,15 @@ class DatabaseManager:
                         picks_count INT DEFAULT 0,
                         daily_score INT DEFAULT 0,
                         fii_net_cr NUMERIC(12, 2) DEFAULT 0,
-                        dii_net_cr NUMERIC(12, 2) DEFAULT 0
+                        dii_net_cr NUMERIC(12, 2) DEFAULT 0,
+                        scan_count_today INT DEFAULT 0,
+                        scan_duration_sec NUMERIC(8, 1) DEFAULT 0,
+                        ai_source_counts JSONB DEFAULT '{}'::jsonb
                     );
                 """)
+                cur.execute("ALTER TABLE scan_runs ADD COLUMN IF NOT EXISTS scan_count_today INT DEFAULT 0;")
+                cur.execute("ALTER TABLE scan_runs ADD COLUMN IF NOT EXISTS scan_duration_sec NUMERIC(8, 1) DEFAULT 0;")
+                cur.execute("ALTER TABLE scan_runs ADD COLUMN IF NOT EXISTS ai_source_counts JSONB DEFAULT '{}'::jsonb;")
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS stock_signals (
                         id SERIAL PRIMARY KEY,
@@ -254,21 +260,24 @@ class DatabaseManager:
     def save_scan_and_history(self, summary: dict, signals: list, history_row: dict):
         conn = self.get_connection()
         if not conn:
-            return
+            return False
         try:
             with conn.cursor() as cur:
                 cur.execute("""
                     INSERT INTO scan_runs (
                         run_timestamp, ist_time_str, market_status, ai_mode,
                         universe_count, stage1_passed, picks_count, daily_score,
-                        fii_net_cr, dii_net_cr
-                    ) VALUES (NOW(), %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        fii_net_cr, dii_net_cr, scan_count_today, scan_duration_sec,
+                        ai_source_counts
+                    ) VALUES (NOW(), %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
                     RETURNING id;
                 """, (
                     summary["ist_time_str"], summary["market_status"], summary["ai_mode"],
                     summary["universe_count"], summary["stage1_passed"],
                     len(signals), summary["daily_score"],
-                    summary.get("fii_net_cr", 0.0), summary.get("dii_net_cr", 0.0)
+                    summary.get("fii_net_cr", 0.0), summary.get("dii_net_cr", 0.0),
+                    summary.get("scan_count_today", 0), summary.get("scan_duration_sec", 0.0),
+                    json.dumps(summary.get("ai_source_counts", {}))
                 ))
                 run_id = cur.fetchone()[0]
 
@@ -316,9 +325,39 @@ class DatabaseManager:
                     history_row.get("top_gainer", "-"), float(history_row.get("top_gainer_pct", 0.0))
                 ))
             conn.commit()
+            return True
         except Exception as exc:
             conn.rollback()
             print(f"[DB WARNING] Failed saving scan/history: {exc}")
+            return False
+        finally:
+            conn.close()
+
+    def load_scan_history(self, limit: int = 100) -> list:
+        conn = self.get_connection()
+        if not conn:
+            return []
+        try:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT scan_count_today, ist_time_str, market_status, ai_mode,
+                           universe_count, stage1_passed, picks_count, daily_score,
+                           scan_duration_sec, ai_source_counts
+                    FROM scan_runs
+                    ORDER BY id DESC
+                    LIMIT %s;
+                """, (limit,))
+                rows = cur.fetchall()
+                history = []
+                for row in rows:
+                    item = dict(row)
+                    item["scan_duration_sec"] = float(item.get("scan_duration_sec") or 0)
+                    item["ai_source_counts"] = item.get("ai_source_counts") or {}
+                    history.append(item)
+                return history
+        except Exception as exc:
+            print(f"[DB WARNING] Failed loading scan history: {exc}")
+            return []
         finally:
             conn.close()
 

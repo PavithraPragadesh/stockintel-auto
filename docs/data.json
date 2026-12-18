@@ -17,8 +17,15 @@
     ],
     "market_status": "AFTER_HOURS",
     "ai_mode": "Gemini Dual (Bull + Bear)",
-    "ai_live_calls": 6,
+    "ai_live_calls": 4,
+    "ai_partial_calls": 2,
     "ai_fallback_calls": 2,
+    "ai_source_counts": {
+      "live_ai": 4,
+      "partial_ai": 2,
+      "quant_fallback": 2,
+      "rule_based": 4
+    },
     "ai_failure_counts": {
       "ai_partial_score_payload": 2,
       "gemini_http_503": 4
@@ -1718,6 +1725,25 @@
       "daily_score": 78,
       "top_gainer": "MEDANTA",
       "top_gainer_pct": 4.88
+    }
+  ],
+  "scan_history": [
+    {
+      "scan_count_today": 3,
+      "ist_time_str": "18 Dec 2026, 09:22 PM IST",
+      "market_status": "AFTER_HOURS",
+      "ai_mode": "Gemini Dual (Bull + Bear)",
+      "universe_count": 250,
+      "stage1_passed": 20,
+      "picks_count": 12,
+      "daily_score": 78,
+      "scan_duration_sec": 67.8,
+      "ai_source_counts": {
+        "live_ai": 4,
+        "partial_ai": 2,
+        "quant_fallback": 2,
+        "rule_based": 4
+      }
     }
   ]
 }

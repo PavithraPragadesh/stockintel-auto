@@ -110,7 +110,7 @@
           <p id="kpiDailyScore" class="text-2xl sm:text-3xl font-extrabold text-amber-400">--</p>
           <span class="text-xs text-slate-400">/ 100</span>
         </div>
-        <p id="kpiAiMode" class="text-[11px] text-slate-400 mt-1 truncate">AI: Multi-Agent Debate</p>
+        <p id="kpiAiMode" class="text-[11px] text-slate-400 mt-1 truncate">Configured AI: Multi-Agent Debate</p>
       </div>
     </section>
 
@@ -127,8 +127,8 @@
         <span>FII Net: <strong id="statFii" class="text-slate-200">₹0 Cr</strong></span>
         <span>DII Net: <strong id="statDii" class="text-slate-200">₹0 Cr</strong></span>
       </div>
-      <div class="flex items-center gap-2">
-        <span id="aiHealthBadge" class="px-2 py-0.5 rounded bg-slate-800 text-slate-300">AI: Checking</span>
+      <div class="flex flex-wrap items-center gap-2">
+        <span id="aiHealthBadge" class="px-2 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px]">AI sources: Checking</span>
         <span id="dbStatusBadge" class="px-2 py-0.5 rounded bg-slate-800 text-slate-300">Neon DB: Checking</span>
       </div>
     </section>
@@ -143,6 +143,7 @@
       <button onclick="setTab('WATCH_50_80')" id="tab-WATCH_50_80" class="tab-watch-inactive px-3.5 py-1.5 rounded-lg text-xs font-semibold transition">50–80 Analyzed (0)</button>
       <button onclick="setTab('TRADES')" id="tab-TRADES" class="tab-inactive px-3.5 py-1.5 rounded-lg text-xs font-semibold transition">Paper Trades</button>
       <button onclick="setTab('HISTORY')" id="tab-HISTORY" class="tab-inactive px-3.5 py-1.5 rounded-lg text-xs font-semibold transition">Daily History</button>
+      <button onclick="setTab('SCAN_HISTORY')" id="tab-SCAN_HISTORY" class="tab-inactive px-3.5 py-1.5 rounded-lg text-xs font-semibold transition">Scan History</button>
     </div>
 
     <!-- Signals Grid View -->
@@ -238,6 +239,31 @@
             </tr>
           </thead>
           <tbody id="historyTableBody" class="divide-y divide-slate-800"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Scan History View -->
+    <section id="scanHistorySection" class="hidden space-y-4">
+      <div class="card p-4">
+        <h2 class="font-semibold text-sm text-white">Scanning History</h2>
+        <p class="text-[11px] text-slate-400 mt-1">Recent scan runs with their configured AI mode, actual score sources, results, and duration.</p>
+      </div>
+      <div class="card overflow-x-auto">
+        <table class="w-full text-left text-xs min-w-[900px]">
+          <thead class="bg-slate-900/70 text-slate-400 uppercase text-[10px]">
+            <tr>
+              <th class="px-4 py-3">Run</th>
+              <th class="px-4 py-3">Time (IST)</th>
+              <th class="px-4 py-3">Market</th>
+              <th class="px-4 py-3">Configured AI</th>
+              <th class="px-4 py-3">Scanned / Passed / Picks</th>
+              <th class="px-4 py-3">Score</th>
+              <th class="px-4 py-3">Actual Score Sources</th>
+              <th class="px-4 py-3">Duration</th>
+            </tr>
+          </thead>
+          <tbody id="scanHistoryTableBody" class="divide-y divide-slate-800"></tbody>
         </table>
       </div>
     </section>
@@ -447,7 +473,7 @@
 
     function setTab(tab) {
       activeTab = tab;
-      ['ALL', 'INTRADAY', 'DELIVERY', 'SIP_MF', 'BOND_DEBT', 'WATCH_50_80', 'TRADES', 'HISTORY'].forEach(t => {
+      ['ALL', 'INTRADAY', 'DELIVERY', 'SIP_MF', 'BOND_DEBT', 'WATCH_50_80', 'TRADES', 'HISTORY', 'SCAN_HISTORY'].forEach(t => {
         const btn = document.getElementById('tab-' + t);
         if (!btn) return;
         if (t === 'WATCH_50_80') {
@@ -481,11 +507,13 @@
       const w5080Sec = document.getElementById('watch5080Section');
       const trdSec = document.getElementById('tradesSection');
       const hisSec = document.getElementById('historySection');
+      const scanHisSec = document.getElementById('scanHistorySection');
 
       sigSec.classList.add('hidden');
       w5080Sec.classList.add('hidden');
       trdSec.classList.add('hidden');
       hisSec.classList.add('hidden');
+      scanHisSec.classList.add('hidden');
 
       if (activeTab === 'WATCH_50_80') {
         w5080Sec.classList.remove('hidden');
@@ -496,6 +524,9 @@
       } else if (activeTab === 'HISTORY') {
         hisSec.classList.remove('hidden');
         renderHistoryView();
+      } else if (activeTab === 'SCAN_HISTORY') {
+        scanHisSec.classList.remove('hidden');
+        renderScanHistoryView();
       } else {
         sigSec.classList.remove('hidden');
         renderSignalsGrid();
@@ -594,7 +625,7 @@
         if (watchFilter === '70_80' && !(sc >= 70 && sc <= 80)) return false;
         if (watchFilter === '60_69' && !(sc >= 60 && sc <= 69)) return false;
         if (watchFilter === '50_59' && !(sc >= 50 && sc <= 59)) return false;
-        if (watchFilter === 'AI' && item.analysis_type !== 'AI + Quant') return false;
+        if (watchFilter === 'AI' && !['AI + Quant', 'Partial AI + Quant'].includes(item.analysis_type)) return false;
         if (q) {
           const hay = `${item.symbol} ${item.company_name || ''} ${item.sector || ''} ${item.reason || ''}`.toLowerCase();
           if (!hay.includes(q)) return false;
@@ -755,6 +786,36 @@
       });
     }
 
+    function renderScanHistoryView() {
+      const history = appData.scan_history || [];
+      const tbody = document.getElementById('scanHistoryTableBody');
+      if (!history.length) {
+        tbody.innerHTML = '<tr><td colspan="8" class="px-4 py-8 text-center text-slate-400">No scan history is available yet. Run a scan to start recording runs.</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = history.map(run => {
+        const counts = run.ai_source_counts;
+        const hasSourceCounts = counts && typeof counts === 'object' && Object.keys(counts).length > 0;
+        const liveLabel = run.ai_mode === 'Gemini Dual (Bull + Bear)' ? 'Gemini Dual' : 'Live AI';
+        const sourceSummary = hasSourceCounts
+          ? `<span class="text-emerald-300">${liveLabel} ${Number(counts.live_ai || 0)}</span> · <span class="text-amber-300">Partial ${Number(counts.partial_ai || 0)}</span> · <span class="text-rose-300">Fallback ${Number(counts.quant_fallback || 0)}</span> · <span class="text-slate-300">Rules ${Number(counts.rule_based || 0)}</span>`
+          : '<span class="text-slate-500">Not recorded for this older run</span>';
+        return `
+          <tr>
+            <td class="px-4 py-3 font-semibold text-white">#${run.scan_count_today || '—'}</td>
+            <td class="px-4 py-3 whitespace-nowrap text-slate-200">${run.ist_time_str || '—'}</td>
+            <td class="px-4 py-3 text-slate-300">${run.market_status || '—'}</td>
+            <td class="px-4 py-3 text-slate-300">${run.ai_mode || '—'}</td>
+            <td class="px-4 py-3 text-slate-300">${Number(run.universe_count || 0)} / ${Number(run.stage1_passed || 0)} / ${Number(run.picks_count || 0)}</td>
+            <td class="px-4 py-3 font-bold text-amber-400">${Number(run.daily_score || 0)}/100</td>
+            <td class="px-4 py-3 whitespace-nowrap">${sourceSummary}</td>
+            <td class="px-4 py-3 text-slate-300">${run.scan_duration_sec ? fmtDuration(run.scan_duration_sec) : '—'}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
     async function loadDashboard(manualRefresh = false) {
       try {
         const res = await fetch('data.json?t=' + Date.now());
@@ -792,7 +853,7 @@
         document.getElementById('kpiTopGainer').textContent = p.top_gainer !== '-' ? `${p.top_gainer} (${p.top_gainer_pct >= 0 ? '+' : ''}${p.top_gainer_pct}%)` : '-';
         document.getElementById('kpiTopGainerSub').textContent = `Win Rate: ${p.win_rate}%`;
         document.getElementById('kpiDailyScore').textContent = s.daily_score;
-        document.getElementById('kpiAiMode').textContent = 'AI: ' + s.ai_mode;
+        document.getElementById('kpiAiMode').textContent = 'Configured AI: ' + s.ai_mode;
 
         document.getElementById('statScanCount').textContent = s.scan_count_today ? `#${s.scan_count_today} today` : '#-';
         document.getElementById('statUniverse').textContent = s.universe_count;
@@ -828,26 +889,29 @@
         }
 
         const aiBadge = document.getElementById('aiHealthBadge');
-        if (s.ai_live_calls !== undefined) {
-          const liveCalls = Number(s.ai_live_calls || 0);
-          const fallbackCalls = Number(s.ai_fallback_calls || 0);
-          if (liveCalls > 0 && fallbackCalls > 0) {
-            aiBadge.textContent = `AI Live: ${liveCalls} • Fallback: ${fallbackCalls}`;
-            aiBadge.className = 'px-2 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-700/40';
-          } else if (liveCalls > 0) {
-            aiBadge.textContent = `AI Live: ${liveCalls} OK`;
-            aiBadge.className = 'px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-700/40';
-          } else if (fallbackCalls > 0) {
-            aiBadge.textContent = `AI Fallback (${fallbackCalls})`;
-            aiBadge.className = 'px-2 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-700/40';
-          } else {
-            aiBadge.textContent = 'AI Ready';
-            aiBadge.className = 'px-2 py-0.5 rounded bg-slate-800 text-slate-300';
+        const sourceCounts = s.ai_source_counts || (appData.signals || []).reduce((counts, signal) => {
+          let source = signal.ai_source;
+          if (!['live_ai', 'partial_ai', 'quant_fallback', 'rule_based'].includes(source)) {
+            source = ['SIP_MF', 'BOND_DEBT'].includes(signal.module)
+              ? 'rule_based'
+              : (signal.ai_verified ? 'live_ai' : 'quant_fallback');
           }
-          aiBadge.title = s.ai_failure_counts
-            ? `AI failure counts: ${JSON.stringify(s.ai_failure_counts)}`
-            : '';
-        }
+          counts[source] = (counts[source] || 0) + 1;
+          return counts;
+        }, { live_ai: 0, partial_ai: 0, quant_fallback: 0, rule_based: 0 });
+        const liveLabel = s.ai_mode === 'Gemini Dual (Bull + Bear)' ? 'Gemini Dual' : 'Live AI';
+        const liveCount = Number(sourceCounts.live_ai || 0);
+        const partialCount = Number(sourceCounts.partial_ai || 0);
+        const fallbackCount = Number(sourceCounts.quant_fallback || 0);
+        const ruleCount = Number(sourceCounts.rule_based || 0);
+        aiBadge.textContent = `${liveLabel}: ${liveCount} • Partial: ${partialCount} • Fallback: ${fallbackCount} • Rules: ${ruleCount}`;
+        aiBadge.className = partialCount > 0 || fallbackCount > 0
+          ? 'px-2 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-700/40 text-[10px]'
+          : liveCount > 0
+            ? 'px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-700/40 text-[10px]'
+            : 'px-2 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px]';
+        aiBadge.title = `${s.ai_mode} configured. Live counts require both AI scores to validate; partial counts use fallback for one score.`
+          + (s.ai_failure_counts ? ` API failures: ${JSON.stringify(s.ai_failure_counts)}` : '');
 
         const dbBadge = document.getElementById('dbStatusBadge');
         dbBadge.textContent = s.db_connected ? 'Neon DB: Connected ✓' : 'Neon DB: JSON Mode';

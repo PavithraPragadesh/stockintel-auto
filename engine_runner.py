@@ -691,6 +691,7 @@ class MultiAgentDebateEngine:
         self.groq_key = os.getenv("GROQ_API_KEY", "").strip()
         self.gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
         self.live_calls = 0
+        self.partial_calls = 0
         self.fallback_calls = 0
         self.failure_counts = {}
         if self.groq_key and self.gemini_key:
@@ -910,8 +911,10 @@ class MultiAgentDebateEngine:
             self._record_failure("ai_invalid_score_payload")
         elif (live_bull_score is None) != (live_bear_score is None):
             self._record_failure("ai_partial_score_payload")
-        if used_live_ai:
+        if fully_live_ai:
             self.live_calls += 1
+        elif used_live_ai:
+            self.partial_calls += 1
         else:
             self.fallback_calls += 1
 
@@ -1553,6 +1556,10 @@ def run_engine():
     ][-9:]
     recent_durations.append(scan_duration_sec)
     avg_scan_duration_sec = round(sum(recent_durations) / len(recent_durations), 1)
+    ai_source_counts = {
+        source: sum(1 for signal in final_signals if signal.get("ai_source") == source)
+        for source in ("live_ai", "partial_ai", "quant_fallback", "rule_based")
+    }
 
     summary = {
         "app_version": "StockIntel Auto v4.4 Pro",
@@ -1565,7 +1572,9 @@ def run_engine():
         "market_status": market_status,
         "ai_mode": ai_engine.mode,
         "ai_live_calls": ai_engine.live_calls,
+        "ai_partial_calls": ai_engine.partial_calls,
         "ai_fallback_calls": ai_engine.fallback_calls,
+        "ai_source_counts": ai_source_counts,
         "ai_failure_counts": dict(ai_engine.failure_counts),
         "db_connected": db_ok,
         "universe_count": len(all_symbols),
@@ -1614,13 +1623,37 @@ def run_engine():
         "top_gainer": top_gainer_sym,
         "top_gainer_pct": top_gainer_pct,
     }
+    current_scan = {
+        "scan_count_today": scan_count_today,
+        "ist_time_str": ist_str,
+        "market_status": market_status,
+        "ai_mode": ai_engine.mode,
+        "universe_count": len(all_symbols),
+        "stage1_passed": stage1_total,
+        "picks_count": len(final_signals),
+        "daily_score": daily_score,
+        "scan_duration_sec": scan_duration_sec,
+        "ai_source_counts": ai_source_counts,
+    }
 
     if db_ok:
         db.upsert_paper_trades(trades)
-        db.save_scan_and_history(summary, final_signals, history_row)
+        scan_saved = db.save_scan_and_history(summary, final_signals, history_row)
         history_list = db.load_daily_history(limit=30)
+        scan_history = db.load_scan_history(limit=100)
+        if not scan_saved:
+            scan_history = [current_scan] + (scan_history or [
+                item for item in prev_payload.get("scan_history", []) if isinstance(item, dict)
+            ])[:99]
+        elif not scan_history:
+            scan_history = [current_scan] + [
+                item for item in prev_payload.get("scan_history", []) if isinstance(item, dict)
+            ][:99]
     else:
         history_list = [history_row]
+        scan_history = [current_scan] + [
+            item for item in prev_payload.get("scan_history", []) if isinstance(item, dict)
+        ][:99]
 
     output_payload = {
         "summary": summary,
@@ -1629,6 +1662,7 @@ def run_engine():
         "analyzed_50_80": analyzed_50_80,
         "paper_trades": trades[:60],
         "daily_history": history_list,
+        "scan_history": scan_history,
     }
 
     atomic_write_json("docs/data.json", output_payload)
@@ -1636,7 +1670,7 @@ def run_engine():
         f"[DONE] Scan #{scan_count_today} completed in {scan_duration_sec}s | "
         f"Breadth: {market_breadth_pct}% ({breadth_regime}) | Signals: {len(final_signals)} "
         f"(Intra: {intra_selected}, Deliv: {deliv_selected}) | 50-80 Watchlist: {len(analyzed_50_80)} | "
-        f"AI Live/Fallback: {ai_engine.live_calls}/{ai_engine.fallback_calls} | "
+        f"AI Live/Partial/Fallback: {ai_engine.live_calls}/{ai_engine.partial_calls}/{ai_engine.fallback_calls} | "
         f"Open Trades: {len(open_trades)} | Total P&L: ₹{total_pnl}"
     )
 
