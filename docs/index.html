@@ -314,6 +314,7 @@
     let pollTimer = null;
     let waitingForDataPublish = false;
     let prevScanTimestamp = null;
+    let scanFailed = false;
     let dispatchStartedAt = null;
     let dispatchBaselineRunId = null;
     let latestWorkflowRunId = null;
@@ -392,9 +393,14 @@
       const scanBtn = document.getElementById('scanNowBtn');
 
       if (run) {
+        scanFailed = false;
         activeRun = run;
         banner.classList.remove('hidden');
+        banner.classList.remove('bg-rose-950/70', 'border-rose-500/40');
+        banner.classList.add('bg-blue-950/70', 'border-blue-500/40');
         pill.classList.remove('hidden');
+        pill.classList.remove('bg-rose-500/20', 'text-rose-300', 'border-rose-500/40');
+        pill.classList.add('bg-blue-500/20', 'text-blue-300', 'border-blue-500/40');
         const triggerLabel = run.event === 'schedule' ? 'Scheduled 30-Min Market Scan' : 'Manual Cloud Scan';
         document.getElementById('liveScanTitle').textContent =
           ['requested', 'queued', 'waiting', 'pending'].includes(run.status)
@@ -410,6 +416,7 @@
         updateEtaDisplay();
         if (!etaTicker) etaTicker = setInterval(updateEtaDisplay, 1000);
       } else {
+        if (scanFailed) return;
         activeRun = null;
         banner.classList.add('hidden');
         pill.classList.add('hidden');
@@ -420,6 +427,30 @@
           clearInterval(etaTicker);
           etaTicker = null;
         }
+      }
+    }
+
+    function setScanFailureUI(message) {
+      scanFailed = true;
+      activeRun = null;
+      const banner = document.getElementById('liveScanBanner');
+      const pill = document.getElementById('scanLivePill');
+      const scanBtn = document.getElementById('scanNowBtn');
+      banner.classList.remove('hidden', 'bg-blue-950/70', 'border-blue-500/40');
+      banner.classList.add('bg-rose-950/70', 'border-rose-500/40');
+      pill.classList.remove('hidden', 'bg-blue-500/20', 'text-blue-300', 'border-blue-500/40');
+      pill.classList.add('bg-rose-500/20', 'text-rose-300', 'border-rose-500/40');
+      document.getElementById('liveScanTitle').textContent = 'Scan Failed';
+      document.getElementById('liveScanSub').textContent = message;
+      document.getElementById('liveScanEta').textContent = 'The scan did not complete. Retry when ready.';
+      document.getElementById('scanLivePillText').textContent = 'FAILED';
+      document.getElementById('liveScanAvgNote').textContent = 'Your previous scan data is unchanged.';
+      scanBtn.textContent = 'Retry Scan';
+      scanBtn.disabled = false;
+      scanBtn.classList.remove('opacity-60', 'cursor-not-allowed');
+      if (etaTicker) {
+        clearInterval(etaTicker);
+        etaTicker = null;
       }
     }
 
@@ -485,8 +516,9 @@
             dispatchStartedAt = null;
             dispatchBaselineRunId = null;
             waitingForDataPublish = false;
-            setLiveScanningUI(null);
-            showBanner(`Scan failed (${requestedRun.conclusion || 'unknown result'}). Open GitHub Actions for details.`, 'error');
+            const failureMessage = `GitHub Actions could not complete the scan (${requestedRun.conclusion || 'unknown result'}). Press Retry Scan to try again.`;
+            setScanFailureUI(failureMessage);
+            showBanner(failureMessage, 'error');
             scheduleNextPoll(token ? 25000 : 75000);
             return;
           }
@@ -541,8 +573,9 @@
         dispatchStartedAt = null;
         dispatchBaselineRunId = null;
         waitingForDataPublish = false;
-        setLiveScanningUI(null);
-        showBanner('GitHub accepted the scan request, but no workflow run appeared. Check Actions and repository permissions.', 'error');
+        const failureMessage = 'GitHub accepted the request, but no workflow run appeared. Check Actions or press Retry Scan.';
+        setScanFailureUI(failureMessage);
+        showBanner(failureMessage, 'error');
         scheduleNextPoll(25000);
         return;
       }
@@ -1110,18 +1143,18 @@
           } catch (parseError) {
             errorMessage = errText.slice(0, 180);
           }
-          setLiveScanningUI(null);
-          showBanner(
-            `GitHub could not start the scan (HTTP ${resp.status}). ${errorMessage || 'Check repository and Actions permissions.'}`,
-            'error'
-          );
+          const failureMessage =
+            `GitHub could not start the scan (HTTP ${resp.status}). ${errorMessage || 'Check repository and Actions permissions.'} Press Retry Scan when ready.`;
+          setScanFailureUI(failureMessage);
+          showBanner(failureMessage, 'error');
           console.error(errText);
         }
       } catch (e) {
         dispatchStartedAt = null;
         dispatchBaselineRunId = null;
-        setLiveScanningUI(null);
-        showBanner('Network error triggering GitHub workflow: ' + e.message, 'error');
+        const failureMessage = `Network error starting the scan: ${e.message}. Press Retry Scan to try again.`;
+        setScanFailureUI(failureMessage);
+        showBanner(failureMessage, 'error');
       }
     }
 
