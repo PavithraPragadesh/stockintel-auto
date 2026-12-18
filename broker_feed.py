@@ -274,17 +274,24 @@ class MarketDataFeed:
                 data = resp.json()
                 fii_net = 0.0
                 dii_net = 0.0
+                fii_found = False
+                dii_found = False
                 for row in data:
                     cat = str(row.get("category", "")).upper()
                     val = float(str(row.get("netValue", "0")).replace(",", ""))
                     if "FII" in cat or "FPI" in cat:
                         fii_net = val
+                        fii_found = True
                     elif "DII" in cat:
                         dii_net = val
-                return {"fii_net_cr": round(fii_net, 2), "dii_net_cr": round(dii_net, 2)}
+                        dii_found = True
+                return {
+                    "fii_net_cr": round(fii_net, 2) if fii_found else None,
+                    "dii_net_cr": round(dii_net, 2) if dii_found else None,
+                }
         except Exception as exc:
             print(f"[FEED INFO] FII/DII endpoint unavailable: {exc}")
-        return {"fii_net_cr": 0.0, "dii_net_cr": 0.0}
+        return {"fii_net_cr": None, "dii_net_cr": None}
 
     def fetch_nse_delivery_map(self) -> dict:
         """
@@ -362,6 +369,30 @@ class MarketDataFeed:
                             norm = _normalize_single_df(sub)
                             if not norm.empty and len(norm) >= 15:
                                 ohlcv_map[sym_clean] = norm
+                    else:
+                        print(
+                            f"[FEED WARNING] yfinance returned an unlabelled flat frame for "
+                            f"{len(chunk)} tickers; retrying individually."
+                        )
+                        for ticker in chunk:
+                            sym_clean = ticker.replace(".NS", "")
+                            try:
+                                single_raw = yf.download(
+                                    tickers=ticker,
+                                    period=period,
+                                    interval=interval,
+                                    progress=False,
+                                    auto_adjust=True,
+                                )
+                                norm = _normalize_single_df(
+                                    extract_ticker_ohlcv(single_raw, ticker, allow_single=True)
+                                )
+                                if not norm.empty and len(norm) >= 15:
+                                    ohlcv_map[sym_clean] = norm
+                                else:
+                                    print(f"[FEED WARNING] No usable OHLCV rows for {sym_clean}.")
+                            except Exception as exc:
+                                print(f"[FEED WARNING] Individual yfinance download failed for {sym_clean}: {exc}")
                     break
                 except Exception as exc:
                     wait_s = (1.8 ** attempt) + random.uniform(0.3, 1.0)

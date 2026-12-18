@@ -70,16 +70,16 @@ def get_india_vix_regime() -> tuple:
     try:
         vix_df = yf.download("^INDIAVIX", period="5d", progress=False)
         if vix_df is None or vix_df.empty:
-            return None, "UNKNOWN", True, 1.0
+            return None, "UNKNOWN", False, 0.0
         close_col = vix_df["Close"]
         if isinstance(close_col, pd.DataFrame):
             close_col = close_col.iloc[:, 0]
         valid = close_col.dropna()
         if valid.empty:
-            return None, "UNKNOWN", True, 1.0
+            return None, "UNKNOWN", False, 0.0
         vix_val = round(safe_float(valid.iloc[-1], 0.0), 2)
         if vix_val <= 0:
-            return None, "UNKNOWN", True, 1.0
+            return None, "UNKNOWN", False, 0.0
         if vix_val > 20.0:
             return vix_val, "HIGH_FEAR", False, 0.0
         if vix_val >= 16.0:
@@ -87,7 +87,7 @@ def get_india_vix_regime() -> tuple:
         return vix_val, "NORMAL", True, 1.0
     except Exception as exc:
         print(f"[VIX WARNING] Could not fetch India VIX: {exc}")
-        return None, "UNKNOWN", True, 1.0
+        return None, "UNKNOWN", False, 0.0
 
 
 def compute_indicators(df: pd.DataFrame) -> dict:
@@ -112,13 +112,15 @@ def compute_indicators(df: pd.DataFrame) -> dict:
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
     rs = gain / loss.replace(0, np.nan)
     rsi_series = 100 - (100 / (1 + rs))
+    rsi_series = rsi_series.where(loss != 0, np.where(gain > 0, 100.0, 50.0))
     rsi = safe_float(rsi_series.iloc[-1], 50.0)
 
     ema20 = safe_float(close.ewm(span=20, adjust=False).mean().iloc[-1], ltp)
     ema50 = safe_float(close.ewm(span=50, adjust=False).mean().iloc[-1], ltp)
     ema200_series = close.ewm(span=200, adjust=False).mean()
-    ema200 = safe_float(ema200_series.iloc[-1], ema50) if n >= 120 else ema50
-    above_ema200 = ltp >= ema200
+    ema200 = safe_float(ema200_series.iloc[-1], ltp)
+    ema200_valid = n >= 200
+    above_ema200 = ltp >= ema200 if ema200_valid else None
     dist_ema20_pct = ((ltp - ema20) / ema20 * 100.0) if ema20 > 0 else 0.0
 
     high_52w = safe_float(high.tail(252).max(), ltp)
@@ -185,6 +187,7 @@ def compute_indicators(df: pd.DataFrame) -> dict:
         "ema20": round(ema20, 2),
         "ema50": round(ema50, 2),
         "ema200": round(ema200, 2),
+        "ema200_valid": ema200_valid,
         "above_ema200": above_ema200,
         "dist_ema20_pct": round(dist_ema20_pct, 2),
         "pct_from_52w_high": round(pct_from_52w_high, 2),
@@ -202,10 +205,11 @@ def compute_indicators(df: pd.DataFrame) -> dict:
     }
 
 
-def fetch_intraday_15m_timing(symbols: list) -> dict:
+def fetch_intraday_15m_timing(symbols: list, now_ist: datetime = None) -> dict:
     results = {}
     if not symbols:
         return results
+    now_ist = now_ist or get_ist_now()
     ns_tickers = [f"{s}.NS" for s in symbols]
     try:
         raw = yf.download(
@@ -230,10 +234,23 @@ def fetch_intraday_15m_timing(symbols: list) -> dict:
                 if len(sub) < 4:
                     continue
 
-                latest_day = sub.index[-1].date()
-                day_df = sub[sub.index.date == latest_day]
+                timestamps = pd.DatetimeIndex(sub.index)
+                timestamps_ist = (
+                    timestamps.tz_localize(IST) if timestamps.tz is None
+                    else timestamps.tz_convert(IST)
+                )
+                today_mask = np.asarray(timestamps_ist.date == now_ist.date())
+                if not today_mask.any():
+                    continue
+                latest_bar = timestamps_ist[-1].to_pydatetime()
+                if (
+                    check_market_status(now_ist) == "LIVE_MARKET"
+                    and (now_ist - latest_bar).total_seconds() > 45 * 60
+                ):
+                    continue
+                day_df = sub.loc[today_mask]
                 if len(day_df) < 2:
-                    day_df = sub.tail(12)
+                    continue
 
                 c = day_df["Close"].astype(float)
                 h = day_df["High"].astype(float)
@@ -266,6 +283,7 @@ def fetch_intraday_15m_timing(symbols: list) -> dict:
                 results[sym] = {
                     "passed": passed,
                     "status": status,
+                    "ltp": round(last_px, 2),
                     "vwap_15m": round(vwap_15m, 2),
                     "fade_from_high_pct": round(fade_pct, 2),
                 }
@@ -291,7 +309,8 @@ def fetch_google_news_headlines(symbol: str, company_name: str = "", max_items: 
             timeout=5,
         )
         if resp.status_code != 200 or not resp.text:
-            return [], []
+            print(f"[NEWS WARNING] RSS returned HTTP {resp.status_code} or an empty response for {symbol}.")
+            return [], [], False
 
         root = ET.fromstring(resp.text)
         for item in root.findall(".//item")[:max_items]:
@@ -313,9 +332,10 @@ def fetch_google_news_headlines(symbol: str, company_name: str = "", max_items: 
             for flag in NEWS_RED_FLAGS:
                 if flag in low_t and flag.strip() not in red_flags:
                     red_flags.append(flag.strip())
-    except Exception:
-        pass
-    return headlines, red_flags
+    except Exception as exc:
+        print(f"[NEWS WARNING] Could not fetch/parse headlines for {symbol}: {exc}")
+        return [], [], False
+    return headlines, red_flags, True
 
 
 def check_fundamentals_and_earnings(symbol: str, known_sector: str = "Equity") -> tuple:
@@ -334,7 +354,7 @@ def check_fundamentals_and_earnings(symbol: str, known_sector: str = "Equity") -
             elif hasattr(cal, "loc") and "Earnings Date" in cal.index:
                 earnings_dates = list(cal.loc["Earnings Date"].values)
 
-            today = date.today()
+            today = get_ist_now().date()
             for ed in earnings_dates:
                 if hasattr(ed, "date"):
                     ed = ed.date()
@@ -342,8 +362,8 @@ def check_fundamentals_and_earnings(symbol: str, known_sector: str = "Equity") -
                     days_left = (ed - today).days
                     if 0 <= days_left <= 2:
                         return False, f"Results in {days_left}d", sector, metrics
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[QUALITY INFO] Earnings calendar unavailable for {symbol}: {exc}")
 
         quote_type = str(info.get("quoteType") or "").upper()
         if quote_type == "ETF":
@@ -393,11 +413,13 @@ def check_fundamentals_and_earnings(symbol: str, known_sector: str = "Equity") -
             return False, "Weak Fund (0/3)", sector, metrics
 
         pe_tag = f" • P/E {metrics['pe_ratio']}" if metrics["pe_ratio"] else ""
-        note = f"Fund {checks_passed}/{checks_run}{pe_tag}" if checks_run > 0 else f"Fund N/A{pe_tag}"
+        if checks_run == 0:
+            return False, "Fundamentals unavailable", sector, metrics
+        note = f"Fund {checks_passed}/{checks_run}{pe_tag}"
         return True, note, sector, metrics
     except Exception as exc:
         print(f"[QUALITY INFO] Skipped fundamental check for {symbol}: {exc}")
-        return True, "Fund N/A", known_sector, metrics
+        return False, "Fundamentals unavailable", known_sector, metrics
 
 
 def score_stage1_setup(ind: dict, rs_rank: int, rs_21d: float, deliv_pct: float, real_deliv: bool, module: str) -> int:
@@ -406,10 +428,11 @@ def score_stage1_setup(ind: dict, rs_rank: int, rs_21d: float, deliv_pct: float,
         score += 8
     if ind["ema20"] > ind["ema50"]:
         score += 7
-    if ind["above_ema200"]:
-        score += 7
-    elif module == "DELIVERY":
-        score -= 6
+    if ind["ema200_valid"]:
+        if ind["above_ema200"]:
+            score += 7
+        elif module == "DELIVERY":
+            score -= 6
 
     if rs_rank >= 85:
         score += 14
@@ -472,7 +495,7 @@ def build_quant_reason(ind: dict, rs_rank: int) -> str:
     reasons = []
     if ind["ltp"] <= ind["ema20"]:
         reasons.append("Below EMA20")
-    elif not ind["above_ema200"]:
+    elif ind["ema200_valid"] and not ind["above_ema200"]:
         reasons.append("Below EMA200")
     if ind["vol_ratio"] < 1.1:
         reasons.append(f"Quiet Vol ({ind['vol_ratio']}x)")
@@ -497,7 +520,7 @@ def ml_win_probability(ind: dict, delivery_pct: float, rs_rank: int, real_delive
         z += 0.35
     if ind["ema20"] > ind["ema50"]:
         z += 0.30
-    if ind["above_ema200"]:
+    if ind["ema200_valid"] and ind["above_ema200"]:
         z += 0.25
     if ind["ltp"] >= ind["vwap5"]:
         z += 0.20
@@ -552,10 +575,11 @@ def compute_dynamic_etf_signal(sym: str, name: str, sector: str, ind: dict, vix_
         bear += 14
         thesis = f"Stretched near highs (RSI {rsi}); stick to small SIP tranches instead of lump-sum."
 
-    if ind["above_ema200"]:
-        bull += 5
-    else:
-        bear += 8
+    if ind["ema200_valid"]:
+        if ind["above_ema200"]:
+            bull += 5
+        else:
+            bear += 8
 
     if vix_val and vix_val > 18:
         bear += 7
@@ -603,20 +627,13 @@ def compute_dynamic_etf_signal(sym: str, name: str, sector: str, ind: dict, vix_
 
 
 def compute_dynamic_bond_signal(sym: str, name: str, sector: str, df, vix_val, breadth_regime: str) -> dict:
-    if df is not None and len(df) >= 15:
-        ind = compute_indicators(df)
-        ltp = ind["ltp"]
-        chg = ind["change_pct"]
-        rsi = ind["rsi"]
-    elif df is not None and len(df) >= 2:
-        valid_closes = df["Close"].dropna()
-        ltp = round(safe_float(valid_closes.iloc[-1], 1000.05), 2) if len(valid_closes) > 0 else 1000.05
-        chg = 0.02
-        rsi = 50.0
-    else:
-        ltp = 1000.05
-        chg = 0.02
-        rsi = 50.0
+    if df is None or len(df) < 15:
+        print(f"[BOND INFO] Skipping {sym}: insufficient market data.")
+        return None
+    ind = compute_indicators(df)
+    ltp = ind["ltp"]
+    chg = ind["change_pct"]
+    rsi = ind["rsi"]
 
     bull = 72
     bear = 22
@@ -731,37 +748,42 @@ class MultiAgentDebateEngine:
                     parsed = extract_json_object(content)
                     if parsed:
                         return parsed
+                    self._record_failure("groq_invalid_json")
                 elif resp.status_code == 429 and attempt == 0:
+                    self._record_failure("groq_http_429")
                     time.sleep(3.0)
                     continue
                 else:
+                    self._record_failure(f"groq_http_{resp.status_code}")
                     print(f"[AI WARNING] Groq HTTP {resp.status_code}: {resp.text[:160]}")
-            except Exception as exc:
+            except requests.RequestException as exc:
+                self._record_failure("groq_request_exception")
+                print(f"[AI WARNING] Groq call failed: {exc}")
+            except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+                self._record_failure("groq_response_parse_exception")
                 print(f"[AI WARNING] Groq call failed: {exc}")
             break
         return {}
 
-    def _call_gemini(self, prompt: str) -> dict:
+    def _call_gemini(self, prompt: str, schema_props: dict = None, required_keys: list = None) -> dict:
         if not self.gemini_key:
             self._record_failure("gemini_key_missing")
             return {}
         model_configs = [
-            (
-                "gemini-3.5-flash-lite",
-                {
-                    "maxOutputTokens": 1024,
-                    "responseMimeType": "application/json",
-                },
-            ),
-            (
-                "gemini-3.6-flash",
-                {
-                    "maxOutputTokens": 700,
-                    "responseMimeType": "application/json",
-                },
-            ),
+            ("gemini-3.5-flash-lite", 900),
+            ("gemini-3.6-flash", 700),
         ]
-        for model, gen_cfg in model_configs:
+        for model, max_tokens in model_configs:
+            gen_cfg = {
+                "maxOutputTokens": max_tokens,
+                "responseMimeType": "application/json",
+            }
+            if schema_props:
+                gen_cfg["responseSchema"] = {
+                    "type": "OBJECT",
+                    "properties": schema_props,
+                    "required": required_keys or list(schema_props.keys()),
+                }
             for attempt in range(2):
                 try:
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -837,7 +859,12 @@ class MultiAgentDebateEngine:
         headlines = candidate.get("news_headlines", [])
         red_flags = candidate.get("news_red_flags", [])
 
-        news_str = " | ".join(headlines[:3]) if headlines else "No recent breaking news."
+        news_str = (
+            " | ".join(headlines[:3]) if headlines
+            else "News feed unavailable; absence of headlines is not confirmed."
+            if candidate.get("news_check_available") is False
+            else "No recent breaking news."
+        )
         flag_str = f"RED FLAGS DETECTED: {', '.join(red_flags)}" if red_flags else "None"
 
         context_str = (
@@ -852,49 +879,53 @@ class MultiAgentDebateEngine:
             f"RecentNews=[{news_str}]. NewsRedFlags=[{flag_str}]"
         )
 
+        bull_prompt = (
+            f"You live and breathe the Indian NSE tape—no textbook fluff, no hype. "
+            f"Hunt ONLY for real smart-money footing: rising volume on up-days (AccumRatio), "
+            f"outperformance vs Nifty (RS_Rank), clean delivery, healthy pullback/breakout structure, "
+            f"solid fundamentals, and fresh catalysts. Treat weak breadth or chasing (>3.5% up / near 20D high) "
+            f"skeptically; reserve 80+ ONLY for rare high-conviction leaders. "
+            f"Analyze: {context_str}. "
+            f'Return ONLY JSON: {{"bull_score": <int 35-92>, "bull_thesis": "<crisp 18-word market-truth reason>"}}'
+        )
+        bear_prompt = (
+            f"You are a cynical, battle-scarred NSE risk desk trader who assumes every breakout is a trap "
+            f"until proven otherwise. Look for operator distribution, sell-on-news, retail FOMO chasing, "
+            f"weak volume behind green candles, 15m fade/VWAP loss, resistance ceilings, fragile market breadth, "
+            f"stretched valuation, or bad headlines. If NewsRedFlags exist or 15mTiming failed, assign bear_score >= 65. "
+            f"First job: protect capital. Critique: {context_str}. "
+            f'Return ONLY JSON: {{"bear_score": <int 22-92>, "bear_risk": "<crisp 18-word trap/downside risk>"}}'
+        )
+        bull_schema = {
+            "bull_score": {"type": "INTEGER"},
+            "bull_thesis": {"type": "STRING"},
+        }
+        bear_schema = {
+            "bear_score": {"type": "INTEGER"},
+            "bear_risk": {"type": "STRING"},
+        }
+
         bull_res = {}
         bear_res = {}
-
-        # Stock-market-native dual-desk persona (tape-reader + risk-first mindset)
         if self.groq_key and self.gemini_key:
-            bull_prompt = (
-                f"You live and breathe the Indian NSE tape—no textbook fluff, no hype. "
-                f"Hunt ONLY for real smart-money footing: rising volume on up-days (AccumRatio), "
-                f"outperformance vs Nifty (RS_Rank), clean delivery, healthy pullback/breakout structure, "
-                f"solid fundamentals, and fresh catalysts. Treat weak breadth or chasing (>3.5% up / near 20D high) "
-                f"skeptically; reserve 80+ ONLY for rare high-conviction leaders. "
-                f"Analyze: {context_str}. "
-                f'Return ONLY JSON: {{"bull_score": <int 35-92>, "bull_thesis": "<crisp 18-word market-truth reason>"}}'
+            bull_res = self._call_groq(bull_prompt) or self._call_gemini(
+                bull_prompt, bull_schema, ["bull_score", "bull_thesis"]
             )
-            bear_prompt = (
-                f"You are a cynical, battle-scarred NSE risk desk trader who assumes every breakout is a trap "
-                f"until proven otherwise. Look for operator distribution, sell-on-news, retail FOMO chasing, "
-                f"weak volume behind green candles, 15m fade/VWAP loss, resistance ceilings, fragile market breadth, "
-                f"stretched valuation, or bad headlines. If NewsRedFlags exist or 15mTiming failed, assign bear_score >= 65. "
-                f"First job: protect capital. Critique: {context_str}. "
-                f'Return ONLY JSON: {{"bear_score": <int 22-92>, "bear_risk": "<crisp 18-word trap/downside risk>"}}'
+            bear_res = self._call_gemini(
+                bear_prompt, bear_schema, ["bear_score", "bear_risk"]
+            ) or self._call_groq(bear_prompt)
+        elif self.gemini_key:
+            bull_res = self._call_gemini(
+                bull_prompt, bull_schema, ["bull_score", "bull_thesis"]
             )
-            bull_res = self._call_groq(bull_prompt) or self._call_gemini(bull_prompt)
-            bear_res = self._call_gemini(bear_prompt) or self._call_groq(bear_prompt)
-        elif self.gemini_key or self.groq_key:
-            combined_prompt = (
-                f"Think like a battle-scarred Indian NSE desk that lives and breathes price-volume action—zero hype, "
-                f"zero textbook talk. Score TWO opposing views honestly:\n"
-                f"1) Conviction Desk (bull_score 35-92): Reward real smart-money footing (RS_Rank alpha vs Nifty, "
-                f"AccumRatio > 1.15, volume-backed moves, clean delivery, strong fundamentals). Do NOT inflate average setups; "
-                f"reserve 80+ strictly for rare, clean risk-reward leaders.\n"
-                f"2) Trap & Survival Desk (bear_score 22-92): Assume a breakout is a retail trap until proven otherwise. "
-                f"Flag FOMO chasing, operator distribution, sell-on-news, resistance ceilings, 15m VWAP failure, weak breadth, "
-                f"or stretched P/E. If NewsRedFlags exist or 15mTiming failed, set bear_score >= 65.\n"
-                f"Data: {context_str}\n"
-                f'Return ONLY JSON: {{"bull_score": <int 35-92>, "bull_thesis": "<crisp 18-word market-truth reason>", '
-                f'"bear_score": <int 22-92>, "bear_risk": "<crisp 18-word trap/downside risk>"}}'
+            time.sleep(0.7)
+            bear_res = self._call_gemini(
+                bear_prompt, bear_schema, ["bear_score", "bear_risk"]
             )
-            combined = self._call_gemini(combined_prompt) if self.gemini_key else self._call_groq(combined_prompt)
-            if combined:
-                bull_res = combined
-                bear_res = combined
-            time.sleep(1.1)  # Respect free-tier RPM cleanly
+            time.sleep(0.8)
+        elif self.groq_key:
+            bull_res = self._call_groq(bull_prompt)
+            bear_res = self._call_groq(bear_prompt)
 
         def valid_live_score(response: dict, key: str, minimum: int, maximum: int):
             try:
@@ -905,6 +936,20 @@ class MultiAgentDebateEngine:
 
         live_bull_score = valid_live_score(bull_res, "bull_score", 35, 92)
         live_bear_score = valid_live_score(bear_res, "bear_score", 22, 92)
+        if live_bull_score is not None and live_bear_score is None and self.gemini_key:
+            rescue_bear = self._call_gemini(
+                bear_prompt, bear_schema, ["bear_score", "bear_risk"]
+            )
+            live_bear_score = valid_live_score(rescue_bear, "bear_score", 22, 92)
+            if rescue_bear:
+                bear_res = {**bear_res, **rescue_bear}
+        elif live_bear_score is not None and live_bull_score is None and self.gemini_key:
+            rescue_bull = self._call_gemini(
+                bull_prompt, bull_schema, ["bull_score", "bull_thesis"]
+            )
+            live_bull_score = valid_live_score(rescue_bull, "bull_score", 35, 92)
+            if rescue_bull:
+                bull_res = {**bull_res, **rescue_bull}
         used_live_ai = live_bull_score is not None or live_bear_score is not None
         fully_live_ai = live_bull_score is not None and live_bear_score is not None
         if (bull_res or bear_res) and not used_live_ai:
@@ -1032,23 +1077,40 @@ def run_engine():
 
     all_symbols = [u[0] for u in universe]
     etf_symbols = [x[0] for x in SIP_ETF_INSTRUMENTS] + [x[0] for x in BOND_DEBT_INSTRUMENTS]
-    all_trade_symbols = [t["symbol"] for t in trades[:60]]
+    all_trade_symbols = list({
+        t["symbol"] for t in trades if t.get("status") == "OPEN"
+    })
     fetch_list = list(dict.fromkeys(all_symbols + etf_symbols + all_trade_symbols))
 
     ohlcv_map = feed.download_batch_ohlcv(fetch_list, period="1y", interval="1d")
     print(f"[FEED] Downloaded 1Y OHLCV history for {len(ohlcv_map)} / {len(fetch_list)} symbols.")
+    trade_timing_map = fetch_intraday_15m_timing(
+        list({t["symbol"] for t in trades if t.get("status") == "OPEN"}),
+        now_ist=now_ist,
+    )
 
     # Nifty 50 Benchmark (via NIFTYBEES)
     nifty_change_pct = 0.0
     nifty_ret_21d = 0.0
     nifty_ret_63d = 0.0
     nifty_below_ema20 = False
-    if "NIFTYBEES" in ohlcv_map and len(ohlcv_map["NIFTYBEES"]) >= 25:
-        nifty_ind = compute_indicators(ohlcv_map["NIFTYBEES"])
+    benchmark_df = ohlcv_map.get("NIFTYBEES")
+    if benchmark_df is None or len(benchmark_df) < 25:
+        try:
+            raw_benchmark = yf.download("^NSEI", period="1y", progress=False, auto_adjust=True)
+            benchmark_df = _normalize_single_df(raw_benchmark)
+        except Exception as exc:
+            print(f"[MARKET WARNING] Could not fetch Nifty benchmark: {exc}")
+            benchmark_df = pd.DataFrame()
+    nifty_benchmark_available = benchmark_df is not None and len(benchmark_df) >= 25
+    if nifty_benchmark_available:
+        nifty_ind = compute_indicators(benchmark_df)
         nifty_change_pct = nifty_ind["change_pct"]
         nifty_ret_21d = nifty_ind["ret_21d"]
         nifty_ret_63d = nifty_ind["ret_63d"]
         nifty_below_ema20 = nifty_ind["ltp"] < nifty_ind["ema20"]
+    else:
+        print("[MARKET WARNING] Nifty benchmark unavailable; RS ranking is neutral and new entries are blocked.")
     nifty_crash_guard = nifty_change_pct <= NIFTY_CRASH_THRESHOLD_PCT
 
     # Market Breadth & Relative Strength Percentile Rank (1-99)
@@ -1067,8 +1129,8 @@ def run_engine():
             above_ema20_count += 1
         if ind["change_pct"] > 0:
             advancing_count += 1
-        rs_21 = ind["ret_21d"] - nifty_ret_21d
-        rs_63 = ind["ret_63d"] - nifty_ret_63d
+        rs_21 = ind["ret_21d"] - nifty_ret_21d if nifty_benchmark_available else 0.0
+        rs_63 = ind["ret_63d"] - nifty_ret_63d if nifty_benchmark_available else 0.0
         rs_composite_scores[sym] = (rs_21 * 0.60) + (rs_63 * 0.40)
 
     valid_univ_n = max(1, len(ind_cache))
@@ -1086,14 +1148,15 @@ def run_engine():
         f"Advancing: {adv_pct}% | Nifty: {nifty_change_pct:+.2f}% (1M: {nifty_ret_21d:+.1f}%)"
     )
 
-    rs_rank_map = {}
-    sorted_rs_syms = sorted(rs_composite_scores.keys(), key=lambda s: rs_composite_scores[s])
-    total_rs_n = max(1, len(sorted_rs_syms))
-    for i, sym in enumerate(sorted_rs_syms):
-        rs_rank_map[sym] = max(1, min(99, int(round(((i + 1) / total_rs_n) * 99))))
+    rs_rank_map = {sym: 50 for sym in ind_cache}
+    if nifty_benchmark_available:
+        sorted_rs_syms = sorted(rs_composite_scores.keys(), key=lambda s: rs_composite_scores[s])
+        total_rs_n = max(1, len(sorted_rs_syms))
+        for i, sym in enumerate(sorted_rs_syms):
+            rs_rank_map[sym] = max(1, min(99, int(round(((i + 1) / total_rs_n) * 99))))
 
     # Auto Trailing Stop-Loss + Sold Shares Today's Price Update
-    is_eod_squareoff = (now_ist.hour == 15 and now_ist.minute >= 15) or now_ist.hour > 15
+    is_eod_squareoff = mins_ist >= 15 * 60 + 15
     for t in trades:
         sym = t["symbol"]
         if not t.get("sector") or t.get("sector") == "Equity":
@@ -1101,19 +1164,22 @@ def run_engine():
 
         entry_px = safe_float(t.get("entry_price"), 0.0)
         fallback_px = safe_float(t.get("current_price"), entry_px)
-        if sym in ohlcv_map:
-            valid_closes = ohlcv_map[sym]["Close"].dropna()
-            latest_px = round(safe_float(valid_closes.iloc[-1], fallback_px), 2) if len(valid_closes) > 0 else fallback_px
-        else:
-            latest_px = fallback_px
-
-        t["todays_price"] = latest_px
-
         if t["status"] != "OPEN":
+            t["todays_price"] = fallback_px
             t["pnl"] = round(safe_float(t.get("pnl"), 0.0), 2)
             t["pnl_pct"] = round(safe_float(t.get("pnl_pct"), 0.0), 2)
             continue
 
+        live_quote = trade_timing_map.get(sym)
+        if not live_quote:
+            if dispatch_mode == "close_trade" and t.get("trade_id") == target_close_id:
+                print(f"[TRADE WARNING] Cannot close {sym}: no current-session 15m quote.")
+            continue
+
+        latest_px = safe_float(live_quote.get("ltp"), fallback_px)
+        if latest_px <= 0:
+            continue
+        t["todays_price"] = latest_px
         t["current_price"] = latest_px
         curr_sl = safe_float(t.get("stop_loss"), 0.0)
         qty = int(safe_float(t.get("qty"), 0))
@@ -1166,8 +1232,8 @@ def run_engine():
             continue
 
         rs_rank = rs_rank_map.get(sym, 50)
-        rs_21d = round(ind["ret_21d"] - nifty_ret_21d, 2)
-        rs_63d = round(ind["ret_63d"] - nifty_ret_63d, 2)
+        rs_21d = round(ind["ret_21d"] - nifty_ret_21d, 2) if nifty_benchmark_available else 0.0
+        rs_63d = round(ind["ret_63d"] - nifty_ret_63d, 2) if nifty_benchmark_available else 0.0
         real_deliv = sym in delivery_map
         deliv_pct = delivery_map[sym] if real_deliv else round(40.0 + min(22.0, ind["vol_ratio"] * 6.0), 1)
         name, sector = meta_lookup.get(sym, (sym, "Equity"))
@@ -1255,6 +1321,7 @@ def run_engine():
             "rs_21d": rs_21d,
             "rs_63d": rs_63d,
             "above_ema200": ind["above_ema200"],
+            "ema200_valid": ind["ema200_valid"],
             "pct_from_52w_high": ind["pct_from_52w_high"],
             "turnover_cr": ind["avg_turnover_cr"],
             "dist_ema20_pct": ind["dist_ema20_pct"],
@@ -1282,7 +1349,9 @@ def run_engine():
         extras.sort(key=lambda x: x["quant_score"], reverse=True)
         pre_shortlist.extend(extras[: max(0, 10 - len(pre_shortlist))])
 
-    timing_15m_map = fetch_intraday_15m_timing([c["symbol"] for c in pre_shortlist])
+    timing_15m_map = fetch_intraday_15m_timing([c["symbol"] for c in pre_shortlist], now_ist=now_ist)
+    if market_status == "LIVE_MARKET" and not timing_15m_map:
+        market_status = "MARKET_DATA_UNAVAILABLE"
 
     quality_shortlist = []
     quality_rejected = 0
@@ -1315,11 +1384,14 @@ def run_engine():
             cand["intraday_timing_passed"] = t15["passed"]
         else:
             cand["intraday_timing"] = "15m N/A"
-            cand["intraday_timing_passed"] = True
+            cand["intraday_timing_passed"] = False
 
-        headlines, red_flags = fetch_google_news_headlines(cand["symbol"], cand["company_name"], max_items=3)
+        headlines, red_flags, news_available = fetch_google_news_headlines(
+            cand["symbol"], cand["company_name"], max_items=3
+        )
         cand["news_headlines"] = headlines
         cand["news_red_flags"] = red_flags
+        cand["news_check_available"] = news_available
         if red_flags:
             print(f"[NEWS RED FLAG] {cand['symbol']}: {red_flags}")
 
@@ -1411,14 +1483,16 @@ def run_engine():
     # Dynamic Bond / G-Sec Signals
     for sym, name, sector in BOND_DEBT_INSTRUMENTS[:2]:
         df = ohlcv_map.get(sym)
-        final_signals.append(compute_dynamic_bond_signal(sym, name, sector, df, india_vix, breadth_regime))
+        bond_signal = compute_dynamic_bond_signal(sym, name, sector, df, india_vix, breadth_regime)
+        if bond_signal:
+            final_signals.append(bond_signal)
 
     # Portfolio & True Daily Drawdown Calculation (Fixes Bug #4)
     realized_pnl = round(sum(safe_float(t.get("pnl")) for t in trades if t["status"] == "CLOSED"), 2)
     unrealized_pnl = round(sum(safe_float(t.get("pnl")) for t in trades if t["status"] == "OPEN"), 2)
     total_pnl = round(realized_pnl + unrealized_pnl, 2)
 
-    prior_history = db.load_daily_history(limit=10) if db_ok else prev_payload.get("daily_history", [])
+    prior_history = (db.load_daily_history(limit=10) if db_ok else []) or prev_payload.get("daily_history", [])
     prev_day_pnl = 0.0
     for h in reversed(prior_history):
         if str(h.get("trade_date")) < today_str:
@@ -1441,10 +1515,11 @@ def run_engine():
     circuit_breaker_active = (
         (daily_drawdown_pct <= DAILY_DRAWDOWN_LIMIT_PCT)
         or nifty_crash_guard
+        or not nifty_benchmark_available
         or (not vix_allow_buys)
     )
     # Fix Bug #6: Never open new paper trades during AFTER_HOURS / WEEKEND even if user clicks Scan Now
-    can_buy_now = (market_status == "LIVE_MARKET")
+    can_buy_now = market_status == "LIVE_MARKET" and bool(timing_15m_map)
     is_intraday_entry_window = (9 * 60 + 30 <= mins_ist <= 14 * 60 + 30) and market_status == "LIVE_MARKET"
 
     min_buy_score = 78
@@ -1474,6 +1549,9 @@ def run_engine():
                 continue
             if sig.get("intraday_timing_passed") is False:
                 print(f"[15M TIMING] Skipped {sig['symbol']} ({sig.get('intraday_timing')}).")
+                continue
+            if sig.get("news_check_available") is False:
+                print(f"[NEWS GUARD] Skipped {sig['symbol']} — news feed unavailable.")
                 continue
 
             sec_key = str(sig.get("sector") or "Equity").strip().upper()
@@ -1532,9 +1610,7 @@ def run_engine():
     total_capital = round(INITIAL_CAPITAL + total_pnl, 2)
 
     wins = sum(1 for t in closed_trades if safe_float(t.get("pnl")) > 0)
-    win_rate = round((wins / len(closed_trades)) * 100.0, 1) if closed_trades else (
-        round(sum(1 for t in open_trades if safe_float(t.get("pnl")) >= 0) / len(open_trades) * 100.0, 1) if open_trades else 0.0
-    )
+    win_rate = round((wins / len(closed_trades)) * 100.0, 1) if closed_trades else 0.0
 
     all_perf = [(t["symbol"], safe_float(t.get("pnl_pct")), safe_float(t.get("pnl"))) for t in trades]
     if all_perf:
@@ -1587,6 +1663,7 @@ def run_engine():
         "india_vix": india_vix,
         "vix_regime": vix_regime,
         "nifty_change_pct": nifty_change_pct,
+        "nifty_benchmark_available": nifty_benchmark_available,
         "nifty_below_ema20": nifty_below_ema20,
         "market_breadth_pct": market_breadth_pct,
         "breadth_regime": breadth_regime,
@@ -1636,10 +1713,22 @@ def run_engine():
         "ai_source_counts": ai_source_counts,
     }
 
+    def merge_daily_history(*sources):
+        merged = {}
+        for source in sources:
+            for item in source or []:
+                if isinstance(item, dict) and item.get("trade_date"):
+                    merged[str(item["trade_date"])] = item
+        return [merged[key] for key in sorted(merged)[-30:]]
+
     if db_ok:
         db.upsert_paper_trades(trades)
         scan_saved = db.save_scan_and_history(summary, final_signals, history_row)
-        history_list = db.load_daily_history(limit=30)
+        history_list = merge_daily_history(
+            prev_payload.get("daily_history", []),
+            db.load_daily_history(limit=30),
+            [history_row],
+        )
         scan_history = db.load_scan_history(limit=100)
         if not scan_saved:
             scan_history = [current_scan] + (scan_history or [
@@ -1650,7 +1739,7 @@ def run_engine():
                 item for item in prev_payload.get("scan_history", []) if isinstance(item, dict)
             ][:99]
     else:
-        history_list = [history_row]
+        history_list = merge_daily_history(prev_payload.get("daily_history", []), [history_row])
         scan_history = [current_scan] + [
             item for item in prev_payload.get("scan_history", []) if isinstance(item, dict)
         ][:99]
@@ -1660,7 +1749,7 @@ def run_engine():
         "portfolio": portfolio,
         "signals": final_signals,
         "analyzed_50_80": analyzed_50_80,
-        "paper_trades": trades[:60],
+        "paper_trades": trades,
         "daily_history": history_list,
         "scan_history": scan_history,
     }

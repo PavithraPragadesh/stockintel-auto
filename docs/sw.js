@@ -1,4 +1,4 @@
-const CACHE_NAME = 'stockintel-v4-4-pro';
+const CACHE_NAME = 'stockintel-auto-v4-4-pro';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -7,7 +7,11 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+      Promise.all(
+        keys
+          .filter((key) => key.startsWith('stockintel-auto-') && key !== CACHE_NAME)
+          .map((key) => caches.delete(key))
+      )
     ).then(() => self.clients.claim())
   );
 });

@@ -6,7 +6,7 @@
   <title>StockIntel Auto v4.4 Pro — Nifty 500 AI & Paper Trading</title>
   <link rel="manifest" href="manifest.json" />
   <meta name="theme-color" content="#0b1120" />
-  <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png" />
+  <link rel="icon" type="image/svg+xml" href="icon.svg" />
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
   <style>
@@ -105,7 +105,7 @@
       </div>
 
       <div class="card p-4 col-span-2 lg:col-span-1">
-        <p class="text-xs text-slate-400">4 PM Daily Score</p>
+        <p class="text-xs text-slate-400">Daily Score</p>
         <div class="flex items-baseline gap-1 mt-1">
           <p id="kpiDailyScore" class="text-2xl sm:text-3xl font-extrabold text-amber-400">--</p>
           <span class="text-xs text-slate-400">/ 100</span>
@@ -320,6 +320,16 @@
       return '₹' + num.toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
     }
 
+    function escapeHtml(value) {
+      return String(value ?? '').replace(/[&<>"']/g, char => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;'
+      })[char]);
+    }
+
     function fmtDuration(sec) {
       const s = Math.max(0, Math.round(Number(sec || 0)));
       if (s < 60) return `${s}s`;
@@ -419,10 +429,17 @@
           `https://api.github.com/repos/${repo}/actions/workflows/stockintel_v4.yml/runs?per_page=6`,
           { headers, cache: 'no-store' }
         );
-        if (!res.ok) return;
+        if (!res.ok) {
+          if (force) showBanner(`Could not check GitHub workflow status (HTTP ${res.status}). Retrying shortly.`, 'error');
+          scheduleNextPoll(90000);
+          return;
+        }
         const json = await res.json();
         const runs = json.workflow_runs || [];
-        if (!runs.length) return;
+        if (!runs.length) {
+          scheduleNextPoll(token ? 25000 : 75000);
+          return;
+        }
 
         const completedDurations = runs
           .filter(r => r.status === 'completed' && r.run_started_at && r.updated_at)
@@ -462,6 +479,7 @@
           scheduleNextPoll(token ? 25000 : 75000);
         }
       } catch (err) {
+        if (force) showBanner('Could not check GitHub workflow status. Retrying shortly.', 'error');
         scheduleNextPoll(90000);
       }
     }
@@ -546,42 +564,59 @@
         const badgeCls = s.verdict.includes('BUY') ? 'badge-buy' : (s.verdict === 'HOLD' ? 'badge-hold' : 'badge-avoid');
         const chgColor = s.change_pct >= 0 ? 'text-emerald-400' : 'text-rose-400';
         const qualBadge = s.quality_note
-          ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-800/90 text-emerald-300 border border-emerald-500/20">${s.quality_note}</span>`
+          ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-800/90 text-emerald-300 border border-emerald-500/20">${escapeHtml(s.quality_note)}</span>`
           : '';
+        const aiBadgeLabel = s.ai_source === 'live_ai'
+          ? (appData.summary?.ai_mode === 'Gemini Dual (Bull + Bear)' ? 'Gemini Verified' : 'Live AI Verified')
+          : s.ai_source === 'partial_ai'
+            ? 'Partial AI'
+            : s.ai_source === 'rule_based'
+              ? 'Rule-Based'
+              : 'Fallback';
+        const aiBadgePill = s.ai_source === 'live_ai'
+          ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/35 font-semibold">${aiBadgeLabel}</span>`
+          : s.ai_source === 'partial_ai'
+            ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/35 font-semibold">${aiBadgeLabel}</span>`
+            : s.ai_source === 'rule_based'
+              ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-700/70 text-slate-300 border border-slate-600 font-semibold">${aiBadgeLabel}</span>`
+              : `<span class="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/35 font-semibold">${aiBadgeLabel}</span>`;
         const rsBadge = (s.rs_rank && s.module !== 'SIP_MF' && s.module !== 'BOND_DEBT')
-          ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 font-semibold">RS ${s.rs_rank}</span>`
+          ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 font-semibold">RS ${escapeHtml(s.rs_rank)}</span>`
           : '';
         const t15Badge = (s.intraday_timing && s.module !== 'SIP_MF' && s.module !== 'BOND_DEBT')
-          ? `<span class="text-[10px] px-1.5 py-0.5 rounded ${s.intraday_timing_passed === false ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30' : 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'}">${s.intraday_timing}</span>`
+          ? `<span class="text-[10px] px-1.5 py-0.5 rounded ${s.intraday_timing_passed === false ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30' : 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'}">${escapeHtml(s.intraday_timing)}</span>`
           : '';
-        const turnoverStr = s.turnover_cr ? `<span>Turn: <strong class="text-slate-200">₹${s.turnover_cr}Cr</strong></span>` : '';
-        const rrStr = s.rr_ratio ? `<span>R:R <strong class="text-emerald-300">1:${s.rr_ratio}</strong></span>` : '';
-        const accumStr = (s.accum_ratio && s.module !== 'SIP_MF' && s.module !== 'BOND_DEBT') ? `<span>Acc: <strong class="text-slate-200">${s.accum_ratio}x</strong></span>` : '';
+        const turnoverStr = s.turnover_cr ? `<span>Turn: <strong class="text-slate-200">₹${escapeHtml(s.turnover_cr)}Cr</strong></span>` : '';
+        const rrStr = s.rr_ratio ? `<span>R:R <strong class="text-emerald-300">1:${escapeHtml(s.rr_ratio)}</strong></span>` : '';
+        const accumStr = (s.accum_ratio && s.module !== 'SIP_MF' && s.module !== 'BOND_DEBT') ? `<span>Acc: <strong class="text-slate-200">${escapeHtml(s.accum_ratio)}x</strong></span>` : '';
         const newsLine = (s.news_headlines && s.news_headlines.length > 0)
-          ? `<p class="text-[10px] text-slate-400 pt-1 border-t border-slate-800/70 truncate" title="${s.news_headlines[0].replace(/"/g, '"')}">📰 ${s.news_headlines[0]}</p>`
-          : '';
+          ? `<p class="text-[10px] text-slate-400 pt-1 border-t border-slate-800/70 truncate" title="${escapeHtml(s.news_headlines[0])}">📰 ${escapeHtml(s.news_headlines[0])}</p>`
+          : s.news_check_available === false
+            ? '<p class="text-[10px] text-amber-300 pt-1 border-t border-slate-800/70">News feed unavailable; entry is blocked.</p>'
+            : '';
         return `
           <div class="card p-4 flex flex-col justify-between space-y-3">
             <div>
               <div class="flex items-start justify-between gap-2">
                 <div>
                   <div class="flex items-center gap-1.5 flex-wrap">
-                    <span class="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded bg-slate-800 text-blue-300 font-semibold">${s.module.replace('_', ' ')}</span>
+                    <span class="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded bg-slate-800 text-blue-300 font-semibold">${escapeHtml(String(s.module || '').replace('_', ' '))}</span>
+                    ${aiBadgePill}
                     ${rsBadge}
                     ${t15Badge}
                     ${qualBadge}
                   </div>
-                  <h3 class="font-bold text-base text-white mt-1.5">${s.symbol} <span class="text-xs font-normal text-slate-400">• ${s.sector}</span></h3>
-                  <p class="text-[11px] text-slate-400 truncate">${s.company_name}</p>
+                  <h3 class="font-bold text-base text-white mt-1.5">${escapeHtml(s.symbol)} <span class="text-xs font-normal text-slate-400">• ${escapeHtml(s.sector)}</span></h3>
+                  <p class="text-[11px] text-slate-400 truncate">${escapeHtml(s.company_name)}</p>
                 </div>
-                <span class="text-[11px] font-bold px-2.5 py-1 rounded-lg shrink-0 ${badgeCls}">${s.verdict}</span>
+                <span class="text-[11px] font-bold px-2.5 py-1 rounded-lg shrink-0 ${badgeCls}">${escapeHtml(s.verdict)}</span>
               </div>
 
               <div class="grid grid-cols-3 gap-2 mt-3 p-2.5 rounded-xl bg-slate-900/80 text-xs">
                 <div>
                   <p class="text-[10px] text-slate-400">LTP</p>
                   <p class="font-bold text-white">${fmtINR(s.ltp)}</p>
-                  <p class="text-[10px] ${chgColor}">${s.change_pct >= 0 ? '+' : ''}${s.change_pct}%</p>
+                  <p class="text-[10px] ${chgColor}">${s.change_pct >= 0 ? '+' : ''}${escapeHtml(s.change_pct)}%</p>
                 </div>
                 <div>
                   <p class="text-[10px] text-slate-400">Target</p>
@@ -590,25 +625,25 @@
                 </div>
                 <div>
                   <p class="text-[10px] text-slate-400">${s.ai_source === 'live_ai' ? 'Live AI Score' : (s.ai_source === 'partial_ai' ? 'Partial AI Score' : (s.ai_source === 'rule_based' ? 'Rule Score' : 'Fallback Score'))}</p>
-                  <p class="font-bold text-amber-400">${s.final_score}/100</p>
-                  <p class="text-[10px] text-slate-400">ML: ${s.ml_win_prob}%</p>
+                  <p class="font-bold text-amber-400">${escapeHtml(s.final_score)}/100</p>
+                  <p class="text-[10px] text-slate-400">ML: ${escapeHtml(s.ml_win_prob)}%</p>
                 </div>
               </div>
 
               <div class="mt-3 space-y-1.5 text-[11px]">
-                <p class="text-emerald-300/90"><strong>Bull (${s.bull_score}):</strong> ${s.bull_thesis}</p>
-                <p class="text-rose-300/90"><strong>Bear (${s.bear_score}):</strong> ${s.bear_risk}</p>
+                <p class="text-emerald-300/90"><strong>Bull (${Number(s.bull_score)}):</strong> ${escapeHtml(s.bull_thesis)}</p>
+                <p class="text-rose-300/90"><strong>Bear (${Number(s.bear_score)}):</strong> ${escapeHtml(s.bear_risk)}</p>
                 ${newsLine}
               </div>
             </div>
 
             <div class="pt-2 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
-              <span>RSI: <strong class="text-slate-200">${s.rsi}</strong></span>
-              <span>Vol: <strong class="text-slate-200">${s.volume_ratio}x</strong></span>
+              <span>RSI: <strong class="text-slate-200">${escapeHtml(s.rsi)}</strong></span>
+              <span>Vol: <strong class="text-slate-200">${escapeHtml(s.volume_ratio)}x</strong></span>
               ${accumStr}
               ${rrStr}
               ${turnoverStr}
-              <span>Deliv: <strong class="text-slate-200">${s.delivery_pct}%</strong></span>
+              <span>Deliv: <strong class="text-slate-200">${escapeHtml(s.delivery_pct)}%</strong></span>
             </div>
           </div>
         `;
@@ -658,24 +693,24 @@
         const verdictBadge = sc >= 70 ? 'badge-buy' : (sc >= 60 ? 'badge-hold' : 'badge-watch');
         const detailHtml = isAi || isPartialAi || isFallback
           ? `<div class="space-y-0.5 text-[11px] max-w-xs">
-               <p class="text-emerald-300/90 truncate" title="${(item.bull_thesis || '').replace(/"/g, '"')}"><strong>Bull (${item.bull_score}):</strong> ${item.bull_thesis || ''}</p>
-               <p class="text-rose-300/90 truncate" title="${(item.bear_risk || '').replace(/"/g, '"')}"><strong>Bear (${item.bear_score}):</strong> ${item.bear_risk || ''}</p>
+               <p class="text-emerald-300/90 truncate" title="${escapeHtml(item.bull_thesis || '')}"><strong>Bull (${Number(item.bull_score)}):</strong> ${escapeHtml(item.bull_thesis || '')}</p>
+               <p class="text-rose-300/90 truncate" title="${escapeHtml(item.bear_risk || '')}"><strong>Bear (${Number(item.bear_score)}):</strong> ${escapeHtml(item.bear_risk || '')}</p>
              </div>`
           : `<div class="text-[11px] text-slate-300 max-w-xs">
-               <span>${item.reason || 'Watchlist Setup'}</span>
-               <div class="text-[10px] text-slate-500 mt-0.5">Turn: ₹${item.turnover_cr || 0}Cr • Acc: ${item.accum_ratio || 1}x • Deliv: ${item.delivery_pct || 0}%</div>
+               <span>${escapeHtml(item.reason || 'Watchlist Setup')}</span>
+               <div class="text-[10px] text-slate-500 mt-0.5">Turn: ₹${escapeHtml(item.turnover_cr || 0)}Cr • Acc: ${escapeHtml(item.accum_ratio || 1)}x • Deliv: ${escapeHtml(item.delivery_pct || 0)}%</div>
              </div>`;
 
         return `
           <tr class="hover:bg-slate-900/50 transition">
             <td class="px-4 py-3">
-              <div class="font-bold text-white">${item.symbol}</div>
-              <div class="text-[10px] text-slate-400 truncate max-w-[170px]">${item.sector || 'Equity'} • ${item.company_name || ''}</div>
+              <div class="font-bold text-white">${escapeHtml(item.symbol)}</div>
+              <div class="text-[10px] text-slate-400 truncate max-w-[170px]">${escapeHtml(item.sector || 'Equity')} • ${escapeHtml(item.company_name || '')}</div>
             </td>
             <td class="px-4 py-3">
               <div class="flex items-center gap-2">
-                <span class="font-extrabold text-sm ${scoreColor}">${sc}</span>
-                <span class="text-[10px] px-1.5 py-0.5 rounded ${verdictBadge}">${item.verdict || 'WATCH'}</span>
+                <span class="font-extrabold text-sm ${scoreColor}">${escapeHtml(sc)}</span>
+                <span class="text-[10px] px-1.5 py-0.5 rounded ${verdictBadge}">${escapeHtml(item.verdict || 'WATCH')}</span>
               </div>
               <div class="w-24 h-1.5 bg-slate-800 rounded-full mt-1.5 overflow-hidden">
                 <div class="h-full ${barColor}" style="width: ${Math.min(100, Math.max(10, sc))}%"></div>
@@ -684,20 +719,20 @@
             <td class="px-4 py-3">
               <div class="flex flex-col gap-1 items-start">
                 ${typeBadge}
-                <span class="text-[10px] text-blue-300 font-medium">${(item.module || 'DELIVERY').replace('_', ' ')}</span>
+                <span class="text-[10px] text-blue-300 font-medium">${escapeHtml(String(item.module || 'DELIVERY').replace('_', ' '))}</span>
               </div>
             </td>
             <td class="px-4 py-3">
               <div class="font-bold text-white">${fmtINR(item.ltp)}</div>
-              <div class="text-[10px] ${chgColor}">${item.change_pct >= 0 ? '+' : ''}${item.change_pct}%</div>
+              <div class="text-[10px] ${chgColor}">${item.change_pct >= 0 ? '+' : ''}${escapeHtml(item.change_pct)}%</div>
             </td>
             <td class="px-4 py-3 text-[11px] text-slate-300">
-              <div>RS <strong class="text-indigo-300">${item.rs_rank || 50}</strong> (${item.rs_21d >= 0 ? '+' : ''}${item.rs_21d || 0}%)</div>
-              <div class="text-[10px] text-slate-400">RSI: ${item.rsi} • Vol: ${item.volume_ratio}x</div>
+              <div>RS <strong class="text-indigo-300">${escapeHtml(item.rs_rank || 50)}</strong> (${item.rs_21d >= 0 ? '+' : ''}${escapeHtml(item.rs_21d || 0)}%)</div>
+              <div class="text-[10px] text-slate-400">RSI: ${escapeHtml(item.rsi)} • Vol: ${escapeHtml(item.volume_ratio)}x</div>
             </td>
             <td class="px-4 py-3 text-[11px]">
               <div><span class="text-emerald-400">${fmtINR(item.target_price)}</span> / <span class="text-rose-400">${fmtINR(item.stop_loss)}</span></div>
-              <div class="text-[10px] text-slate-400">R:R 1:${item.rr_ratio || 1.5} • ML ${item.ml_win_prob || 50}%</div>
+              <div class="text-[10px] text-slate-400">R:R 1:${escapeHtml(item.rr_ratio || 1.5)} • ML ${escapeHtml(item.ml_win_prob || 50)}%</div>
             </td>
             <td class="px-4 py-3">${detailHtml}</td>
           </tr>
@@ -721,20 +756,20 @@
         const todayColor = todaysPx >= entryPx ? 'text-emerald-400' : 'text-rose-400';
         return `
           <tr class="hover:bg-slate-900/40">
-            <td class="px-4 py-3 font-semibold text-white">${t.symbol}<div class="text-[10px] text-slate-400">${t.trade_id}</div></td>
-            <td class="px-4 py-3 text-slate-300">${t.module}</td>
-            <td class="px-4 py-3 text-slate-300">${t.qty}</td>
+            <td class="px-4 py-3 font-semibold text-white">${escapeHtml(t.symbol)}<div class="text-[10px] text-slate-400">${escapeHtml(t.trade_id)}</div></td>
+            <td class="px-4 py-3 text-slate-300">${escapeHtml(t.module)}</td>
+            <td class="px-4 py-3 text-slate-300">${escapeHtml(t.qty)}</td>
             <td class="px-4 py-3 text-slate-200">${fmtINR(t.entry_price)} → <strong>${fmtINR(t.current_price)}</strong></td>
             <td class="px-4 py-3 font-semibold ${todayColor}">${fmtINR(todaysPx)}<div class="text-[10px] text-slate-400">${Number(postExitDeltaPct) >= 0 ? '+' : ''}${postExitDeltaPct}% vs Entry</div></td>
             <td class="px-4 py-3 text-slate-300"><span class="text-emerald-400">${fmtINR(t.target_price)}</span> / <span class="text-rose-400">${fmtINR(t.stop_loss)}</span></td>
-            <td class="px-4 py-3 font-bold ${pnlColor}">${t.pnl >= 0 ? '+' : ''}${fmtINR(t.pnl)} (${t.pnl_pct}%)</td>
+            <td class="px-4 py-3 font-bold ${pnlColor}">${t.pnl >= 0 ? '+' : ''}${fmtINR(t.pnl)} (${escapeHtml(t.pnl_pct)}%)</td>
             <td class="px-4 py-3">
               <span class="px-2 py-0.5 rounded text-[10px] font-semibold ${isOpen ? 'bg-blue-500/20 text-blue-300' : 'bg-slate-800 text-slate-400'}">
-                ${t.status}${t.close_reason ? ' • ' + t.close_reason : ''}
+                ${escapeHtml(t.status)}${t.close_reason ? ' • ' + escapeHtml(t.close_reason) : ''}
               </span>
             </td>
             <td class="px-4 py-3 text-right">
-              ${isOpen ? `<button onclick="triggerCloudWorkflow('close_trade', '${t.trade_id}')" class="px-2.5 py-1 rounded bg-rose-600/80 hover:bg-rose-600 text-white text-[11px] font-semibold">Close</button>` : '<span class="text-slate-500">-</span>'}
+              ${isOpen ? `<button data-trade-id="${escapeHtml(t.trade_id)}" onclick="triggerCloudWorkflow('close_trade', this.dataset.tradeId)" class="px-2.5 py-1 rounded bg-rose-600/80 hover:bg-rose-600 text-white text-[11px] font-semibold">Close</button>` : '<span class="text-slate-500">-</span>'}
             </td>
           </tr>
         `;
@@ -748,13 +783,13 @@
         const pnlColor = h.total_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400';
         return `
           <tr>
-            <td class="px-4 py-3 font-medium text-white">${h.trade_date}</td>
+            <td class="px-4 py-3 font-medium text-white">${escapeHtml(h.trade_date)}</td>
             <td class="px-4 py-3 text-slate-200">${fmtINR(h.total_capital)}</td>
             <td class="px-4 py-3 text-slate-300">${fmtINR(h.invested_amount)}</td>
             <td class="px-4 py-3 font-bold ${pnlColor}">${h.total_pnl >= 0 ? '+' : ''}${fmtINR(h.total_pnl)}</td>
-            <td class="px-4 py-3 text-slate-300">${h.win_rate}%</td>
-            <td class="px-4 py-3 text-emerald-300">${h.top_gainer || '-'} (${h.top_gainer_pct || 0}%)</td>
-            <td class="px-4 py-3 font-bold text-amber-400">${h.daily_score}/100</td>
+            <td class="px-4 py-3 text-slate-300">${escapeHtml(h.win_rate)}%</td>
+            <td class="px-4 py-3 text-emerald-300">${escapeHtml(h.top_gainer || '-')} (${Number(h.top_gainer_pct || 0)}%)</td>
+            <td class="px-4 py-3 font-bold text-amber-400">${escapeHtml(h.daily_score)}/100</td>
           </tr>
         `;
       }).join('');
@@ -803,10 +838,10 @@
           : '<span class="text-slate-500">Not recorded for this older run</span>';
         return `
           <tr>
-            <td class="px-4 py-3 font-semibold text-white">#${run.scan_count_today || '—'}</td>
-            <td class="px-4 py-3 whitespace-nowrap text-slate-200">${run.ist_time_str || '—'}</td>
-            <td class="px-4 py-3 text-slate-300">${run.market_status || '—'}</td>
-            <td class="px-4 py-3 text-slate-300">${run.ai_mode || '—'}</td>
+            <td class="px-4 py-3 font-semibold text-white">#${escapeHtml(run.scan_count_today || '—')}</td>
+            <td class="px-4 py-3 whitespace-nowrap text-slate-200">${escapeHtml(run.ist_time_str || '—')}</td>
+            <td class="px-4 py-3 text-slate-300">${escapeHtml(run.market_status || '—')}</td>
+            <td class="px-4 py-3 text-slate-300">${escapeHtml(run.ai_mode || '—')}</td>
             <td class="px-4 py-3 text-slate-300">${Number(run.universe_count || 0)} / ${Number(run.stage1_passed || 0)} / ${Number(run.picks_count || 0)}</td>
             <td class="px-4 py-3 font-bold text-amber-400">${Number(run.daily_score || 0)}/100</td>
             <td class="px-4 py-3 whitespace-nowrap">${sourceSummary}</td>
@@ -860,8 +895,8 @@
         document.getElementById('statStage1').textContent = s.stage1_passed;
         document.getElementById('statWatch5080').textContent = wCount;
         document.getElementById('tab-WATCH_50_80').textContent = `50–80 Analyzed (${wCount})`;
-        document.getElementById('statFii').textContent = `₹${s.fii_net_cr} Cr`;
-        document.getElementById('statDii').textContent = `₹${s.dii_net_cr} Cr`;
+        document.getElementById('statFii').textContent = s.fii_net_cr == null ? 'N/A' : `₹${s.fii_net_cr} Cr`;
+        document.getElementById('statDii').textContent = s.dii_net_cr == null ? 'N/A' : `₹${s.dii_net_cr} Cr`;
 
         const vixEl = document.getElementById('statVix');
         if (s.india_vix !== null && s.india_vix !== undefined) {
@@ -874,7 +909,10 @@
         }
 
         const niftyEl = document.getElementById('statNifty');
-        if (s.nifty_change_pct !== undefined) {
+        if (s.nifty_benchmark_available === false) {
+          niftyEl.textContent = 'N/A (benchmark unavailable)';
+          niftyEl.className = 'text-slate-400';
+        } else if (s.nifty_change_pct !== undefined) {
           const sign = s.nifty_change_pct >= 0 ? '+' : '';
           const emaLabel = s.nifty_below_ema20 ? 'Below EMA20' : 'Above EMA20';
           niftyEl.textContent = `${sign}${s.nifty_change_pct}% (${emaLabel})`;
@@ -904,7 +942,10 @@
         const partialCount = Number(sourceCounts.partial_ai || 0);
         const fallbackCount = Number(sourceCounts.quant_fallback || 0);
         const ruleCount = Number(sourceCounts.rule_based || 0);
-        aiBadge.textContent = `${liveLabel}: ${liveCount} • Partial: ${partialCount} • Fallback: ${fallbackCount} • Rules: ${ruleCount}`;
+        const failures = s.ai_failure_counts || {};
+        const failTotal = Object.values(failures).reduce((total, count) => total + Number(count || 0), 0);
+        const failSuffix = failTotal > 0 ? ` • Err ${failTotal}` : '';
+        aiBadge.textContent = `${liveLabel}: ${liveCount} • Partial: ${partialCount} • Fallback: ${fallbackCount} • Rules: ${ruleCount}${failSuffix}`;
         aiBadge.className = partialCount > 0 || fallbackCount > 0
           ? 'px-2 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-700/40 text-[10px]'
           : liveCount > 0

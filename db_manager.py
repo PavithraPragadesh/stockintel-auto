@@ -193,7 +193,6 @@ class DatabaseManager:
                            pnl, pnl_pct, status, close_reason, opened_at, closed_at
                     FROM paper_trades
                     ORDER BY opened_ts DESC NULLS LAST, trade_id DESC
-                    LIMIT 250;
                 """)
                 rows = cur.fetchall()
                 result = []
