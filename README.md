@@ -20,13 +20,6 @@ Paper-trading available cash is starting capital plus realized P&L minus open-tr
 2. Enable GitHub Pages (`Settings → Pages → Branch: main / Folder: /docs`).
 3. Go to **Actions → StockIntel Auto v4 Pro → Run workflow** to execute your first scan!
 
-## External Scheduler Fallback
+## Schedule Reliability
 
-GitHub Actions cron can be delayed or missed. To add an independent trigger, configure a cron service such as cron-job.org to send a `POST` request every 30 minutes at `:16` and `:46`, Monday–Friday, using the `Asia/Kolkata` timezone:
-
-- URL: `https://api.github.com/repos/PavithraPragadesh/stockintel-auto/actions/workflows/stockintel_v4.yml/dispatches`
-- Headers: `Accept: application/vnd.github+json`, `Content-Type: application/json`, and `Authorization: Bearer <fine-grained PAT>`
-- JSON body: `{"ref":"main","inputs":{"mode":"auto","trade_id":""}}`
-- PAT access: this repository only, with **Actions: Read and write**.
-
-Keep the external job disabled while the built-in GitHub schedule is active; enabling both can start duplicate scans. After the external job is configured, disable the `schedule:` trigger above before enabling the external job. Never commit or share the PAT in chat.
+The GitHub Actions schedule is best-effort and can be delayed or missed. The dashboard's **Scan History** reports actual runs and inferred overdue weekday slots; an absent run has no GitHub error log. Keep the built-in schedule enabled unless an independent scheduler on infrastructure you control has been configured and tested. Do not store a GitHub token in an unrelated third-party scheduling service.

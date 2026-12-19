@@ -1,5 +1,4 @@
 name: StockIntel Auto v4 Pro
-run-name: StockIntel Auto - ${{ github.event_name }} - ${{ inputs.mode || 'scheduled' }}
 
 on:
   schedule:

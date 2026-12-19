@@ -1141,7 +1141,7 @@
         return `
           <tr>
             <td class="px-4 py-3 whitespace-nowrap text-slate-200">${escapeHtml(formatIstTimestamp(new Date(run.timestamp).toISOString()))}</td>
-            <td class="px-4 py-3 text-slate-300">${run.missingSlot || run.event === 'schedule' ? 'Scheduled' : (run.display_title || '').toLowerCase().includes(' - auto') ? 'External Auto' : 'Manual'}</td>
+            <td class="px-4 py-3 text-slate-300">${run.missingSlot || run.event === 'schedule' ? 'Scheduled' : 'Manual'}</td>
             <td class="px-4 py-3 font-semibold ${statusClass}">${escapeHtml(result)}</td>
             <td class="px-4 py-3 text-slate-300 min-w-[280px]">${escapeHtml(workflowRunDetails(run))}</td>
             <td class="px-4 py-3 whitespace-nowrap text-slate-300">${durationSec > 0 ? fmtDuration(durationSec) : '—'}</td>
