@@ -1190,6 +1190,7 @@
       window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));
     }
 
+    refreshCloudTokenButton();
     loadDashboard(false).then(() => checkLiveWorkflowStatus(false));
   </script>
 </body>
