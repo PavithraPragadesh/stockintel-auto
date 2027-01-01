@@ -77,6 +77,7 @@
 
     <!-- Status Banner -->
     <div id="toastBanner" class="hidden p-3 rounded-xl text-xs font-medium border"></div>
+    <div id="signalFreshnessBanner" class="hidden p-3 rounded-xl text-xs font-medium border border-amber-500/40 bg-amber-950/50 text-amber-200" role="status"></div>
 
     <!-- Primary Portfolio & Performance KPI Grid -->
     <section class="grid grid-cols-2 lg:grid-cols-5 gap-3">
@@ -194,8 +195,11 @@
     <!-- Paper Trades View -->
     <section id="tradesSection" class="hidden card overflow-hidden">
       <div class="p-4 border-b border-slate-800 flex items-center justify-between">
-        <h2 class="font-semibold text-sm text-white">Automated Paper-Trading Ledger</h2>
-        <span class="text-xs text-slate-400">Auto Trailing SL / Target / 3:15 PM Square-Off</span>
+        <div>
+          <h2 class="font-semibold text-sm text-white">Automated Paper-Trading Ledger</h2>
+          <p id="tradeEvaluationSummary" class="text-[11px] text-slate-400 mt-1">v4.4 paper results are tracked separately; older trades remain visible as legacy.</p>
+        </div>
+        <span class="text-xs text-slate-400">15m OHLC stop/target simulation / EOD Square-Off</span>
       </div>
       <div class="overflow-x-auto">
         <table class="w-full text-left text-xs">
@@ -771,7 +775,7 @@
                 <div>
                   <p class="text-[10px] text-slate-400">${s.ai_source === 'live_ai' ? 'Live AI Score' : (s.ai_source === 'partial_ai' ? 'Partial AI Score' : (s.ai_source === 'rule_based' ? 'Rule Score' : 'Fallback Score'))}</p>
                   <p class="font-bold text-amber-400">${escapeHtml(s.final_score)}/100</p>
-                  <p class="text-[10px] text-slate-400">ML: ${escapeHtml(s.ml_win_prob)}%</p>
+                  <p class="text-[10px] text-slate-400" title="Rule-based heuristic, not a calibrated win probability">Setup heuristic: ${escapeHtml(s.ml_win_prob)}/100</p>
                 </div>
               </div>
 
@@ -877,7 +881,7 @@
             </td>
             <td class="px-4 py-3 text-[11px]">
               <div><span class="text-emerald-400">${fmtINR(item.target_price)}</span> / <span class="text-rose-400">${fmtINR(item.stop_loss)}</span></div>
-              <div class="text-[10px] text-slate-400">R:R 1:${escapeHtml(item.rr_ratio || 1.5)} • ML ${escapeHtml(item.ml_win_prob || 50)}%</div>
+              <div class="text-[10px] text-slate-400" title="Rule-based heuristic, not a calibrated win probability">R:R 1:${escapeHtml(item.rr_ratio || 1.5)} • Setup heuristic ${escapeHtml(item.ml_win_prob || 50)}/100</div>
             </td>
             <td class="px-4 py-3">${detailHtml}</td>
           </tr>
@@ -888,6 +892,17 @@
     function renderTradesTable() {
       const tbody = document.getElementById('tradesTableBody');
       const trades = appData.paper_trades || [];
+      const evaluationTrades = trades.filter(t => t.strategy_version === 'v4.4');
+      const evaluationClosed = evaluationTrades.filter(t => t.status === 'CLOSED');
+      const evaluationOpen = evaluationTrades.filter(t => t.status === 'OPEN');
+      const evaluationWins = evaluationClosed.filter(t => Number(t.pnl || 0) > 0).length;
+      const evaluationPnl = evaluationTrades.reduce((sum, t) => sum + Number(t.pnl || 0), 0);
+      const evaluationWinRate = evaluationClosed.length
+        ? `${Math.round((evaluationWins / evaluationClosed.length) * 100)}%`
+        : 'N/A';
+      document.getElementById('tradeEvaluationSummary').textContent = evaluationTrades.length
+        ? `v4.4 cohort: ${evaluationClosed.length} closed • Win rate ${evaluationWinRate} • P&L ${evaluationPnl >= 0 ? '+' : ''}${fmtINR(evaluationPnl)} • ${evaluationOpen.length} open`
+        : 'v4.4 paper evaluation has no tagged trades yet. Older trades are preserved and marked legacy.';
       if (!trades.length) {
         tbody.innerHTML = `<tr><td colspan="9" class="px-4 py-6 text-center text-slate-400">No paper trades recorded yet.</td></tr>`;
         return;
@@ -899,9 +914,10 @@
         const entryPx = Number(t.entry_price || 0);
         const postExitDeltaPct = entryPx > 0 ? (((todaysPx - entryPx) / entryPx) * 100).toFixed(2) : '0.00';
         const todayColor = todaysPx >= entryPx ? 'text-emerald-400' : 'text-rose-400';
+        const cohortLabel = t.strategy_version === 'v4.4' ? 'v4.4 test' : 'legacy';
         return `
           <tr class="hover:bg-slate-900/40">
-            <td class="px-4 py-3 font-semibold text-white">${escapeHtml(t.symbol)}<div class="text-[10px] text-slate-400">${escapeHtml(t.trade_id)}</div></td>
+            <td class="px-4 py-3 font-semibold text-white">${escapeHtml(t.symbol)}<div class="text-[10px] text-slate-400">${escapeHtml(t.trade_id)} • ${cohortLabel}</div></td>
             <td class="px-4 py-3 text-slate-300">${escapeHtml(t.module)}</td>
             <td class="px-4 py-3 text-slate-300">${escapeHtml(t.qty)}</td>
             <td class="px-4 py-3 text-slate-200">${fmtINR(t.entry_price)} → <strong>${fmtINR(t.current_price)}</strong></td>
@@ -1267,6 +1283,19 @@
         const scanNumText = s.scan_count_today ? ` • Scan #${s.scan_count_today} today` : '';
         const durText = s.scan_duration_sec ? ` (Took ${fmtDuration(s.scan_duration_sec)})` : '';
         document.getElementById('lastUpdated').textContent = `Last Scan: ${s.ist_time_str}${scanNumText}${durText}`;
+        const scanTimestamp = Date.parse(s.scan_timestamp || '');
+        const freshnessBanner = document.getElementById('signalFreshnessBanner');
+        if (
+          s.market_status !== 'LIVE_MARKET'
+          || !Number.isFinite(scanTimestamp)
+          || Date.now() - scanTimestamp > 45 * 60 * 1000
+        ) {
+          freshnessBanner.textContent =
+            `Signals are not live entry recommendations. Last scan: ${s.ist_time_str} (${String(s.market_status || 'unknown').replace(/_/g, ' ')}). Wait for a fresh market-hours scan.`;
+          freshnessBanner.classList.remove('hidden');
+        } else {
+          freshnessBanner.classList.add('hidden');
+        }
 
         if (s.avg_scan_duration_sec && s.avg_scan_duration_sec > 10) {
           avgWorkflowDurationSec = Math.max(avgWorkflowDurationSec, Math.round(s.avg_scan_duration_sec + 25));

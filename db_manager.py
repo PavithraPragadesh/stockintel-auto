@@ -133,12 +133,16 @@ class DatabaseManager:
                         close_reason VARCHAR(64),
                         opened_at VARCHAR(64) NOT NULL,
                         closed_at VARCHAR(64),
-                        opened_ts TIMESTAMPTZ DEFAULT NOW()
+                        opened_ts TIMESTAMPTZ DEFAULT NOW(),
+                        strategy_version VARCHAR(16) NOT NULL DEFAULT 'legacy',
+                        last_processed_bar_at TIMESTAMPTZ
                     );
                 """)
                 # Non-destructive schema upgrades for existing Neon DBs
                 cur.execute("ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS sector VARCHAR(64) DEFAULT 'Equity';")
                 cur.execute("ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS opened_ts TIMESTAMPTZ DEFAULT NOW();")
+                cur.execute("ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS strategy_version VARCHAR(16) NOT NULL DEFAULT 'legacy';")
+                cur.execute("ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS last_processed_bar_at TIMESTAMPTZ;")
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS daily_history (
                         trade_date DATE PRIMARY KEY,
@@ -190,7 +194,8 @@ class DatabaseManager:
                 cur.execute("""
                     SELECT trade_id, symbol, company_name, sector, module, side, qty,
                            entry_price, current_price, target_price, stop_loss,
-                           pnl, pnl_pct, status, close_reason, opened_at, closed_at
+                           pnl, pnl_pct, status, close_reason, opened_at, closed_at,
+                           strategy_version, last_processed_bar_at
                     FROM paper_trades
                     ORDER BY opened_ts DESC NULLS LAST, trade_id DESC
                 """)
@@ -201,6 +206,8 @@ class DatabaseManager:
                     for k in ("entry_price", "current_price", "target_price", "stop_loss", "pnl", "pnl_pct"):
                         if item.get(k) is not None:
                             item[k] = float(item[k])
+                    if item.get("last_processed_bar_at") is not None:
+                        item["last_processed_bar_at"] = item["last_processed_bar_at"].isoformat()
                     if not item.get("sector"):
                         item["sector"] = "Equity"
                     result.append(item)
@@ -228,8 +235,9 @@ class DatabaseManager:
                         INSERT INTO paper_trades (
                             trade_id, symbol, company_name, sector, module, side, qty,
                             entry_price, current_price, target_price, stop_loss,
-                            pnl, pnl_pct, status, close_reason, opened_at, closed_at, opened_ts
-                        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                            pnl, pnl_pct, status, close_reason, opened_at, closed_at, opened_ts,
+                            strategy_version, last_processed_bar_at
+                        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                         ON CONFLICT (trade_id) DO UPDATE SET
                             sector = COALESCE(NULLIF(EXCLUDED.sector, 'Equity'), paper_trades.sector, 'Equity'),
                             current_price = EXCLUDED.current_price,
@@ -239,7 +247,8 @@ class DatabaseManager:
                             pnl_pct = EXCLUDED.pnl_pct,
                             status = EXCLUDED.status,
                             close_reason = EXCLUDED.close_reason,
-                            closed_at = EXCLUDED.closed_at;
+                            closed_at = EXCLUDED.closed_at,
+                            last_processed_bar_at = COALESCE(EXCLUDED.last_processed_bar_at, paper_trades.last_processed_bar_at);
                     """, (
                         t["trade_id"], t["symbol"], t.get("company_name", t["symbol"]),
                         t.get("sector", "Equity"), t["module"], t.get("side", "BUY"), int(t["qty"]),
@@ -247,7 +256,8 @@ class DatabaseManager:
                         float(t["target_price"]), float(t["stop_loss"]),
                         float(t["pnl"]), float(t["pnl_pct"]),
                         t["status"], t.get("close_reason"),
-                        t["opened_at"], t.get("closed_at"), opened_dt
+                        t["opened_at"], t.get("closed_at"), opened_dt,
+                        t.get("strategy_version", "legacy"), t.get("last_processed_bar_at")
                     ))
             conn.commit()
         except Exception as exc:

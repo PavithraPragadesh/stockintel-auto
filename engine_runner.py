@@ -14,7 +14,7 @@ import yfinance as yf
 from datetime import datetime, date
 import pytz
 
-from db_manager import DatabaseManager
+from db_manager import DatabaseManager, parse_ist_label_ts
 from broker_feed import (
     MarketDataFeed,
     SIP_ETF_INSTRUMENTS,
@@ -240,24 +240,47 @@ def fetch_intraday_15m_timing(symbols: list, now_ist: datetime = None) -> dict:
                     else timestamps.tz_convert(IST)
                 )
                 today_mask = np.asarray(timestamps_ist.date == now_ist.date())
-                if not today_mask.any():
-                    continue
-                latest_bar = timestamps_ist[-1].to_pydatetime()
-                if (
-                    check_market_status(now_ist) == "LIVE_MARKET"
-                    and (now_ist - latest_bar).total_seconds() > 45 * 60
-                ):
-                    continue
                 day_df = sub.loc[today_mask]
-                if len(day_df) < 2:
+                now_timestamp = pd.Timestamp(now_ist)
+                bars = []
+                for position, (bar_time, row) in enumerate(sub.iterrows()):
+                    bar_timestamp = normalize_ist_timestamp(bar_time)
+                    if (
+                        bar_timestamp is None
+                        or timestamps_ist[position] + pd.Timedelta(minutes=15) > now_timestamp
+                    ):
+                        continue
+                    bars.append({
+                        "timestamp": bar_timestamp.isoformat(),
+                        "open": round(safe_float(row["Open"]), 2),
+                        "high": round(safe_float(row["High"]), 2),
+                        "low": round(safe_float(row["Low"]), 2),
+                        "close": round(safe_float(row["Close"]), 2),
+                    })
+
+                all_close = sub["Close"].astype(float)
+                last_px = safe_float(all_close.iloc[-1], 0.0)
+                if not today_mask.any() or len(day_df) < 2:
+                    results[sym] = {
+                        "passed": False,
+                        "status": "No fresh current-session 15m data",
+                        "ltp": round(last_px, 2),
+                        "vwap_15m": 0.0,
+                        "fade_from_high_pct": 0.0,
+                        "bars": bars,
+                    }
                     continue
 
+                latest_bar = timestamps_ist[-1].to_pydatetime()
+                stale_during_market = (
+                    check_market_status(now_ist) == "LIVE_MARKET"
+                    and (now_ist - latest_bar).total_seconds() > 45 * 60
+                )
                 c = day_df["Close"].astype(float)
                 h = day_df["High"].astype(float)
                 l = day_df["Low"].astype(float)
                 v = day_df["Volume"].astype(float).fillna(0.0)
-
-                last_px = safe_float(c.iloc[-1], 0.0)
+                last_px = safe_float(c.iloc[-1], last_px)
                 day_high = safe_float(h.max(), last_px)
                 tp = (h + l + c) / 3.0
                 v_sum = safe_float(v.sum(), 0.0)
@@ -270,8 +293,10 @@ def fetch_intraday_15m_timing(symbols: list, now_ist: datetime = None) -> dict:
                 recent_c = c.tail(4).values
                 hard_dump = len(recent_c) >= 4 and (recent_c[-1] < recent_c[-2] < recent_c[-3] < recent_c[-4])
 
-                passed = above_vwap and not_fading and (not hard_dump)
-                if passed:
+                passed = above_vwap and not_fading and (not hard_dump) and not stale_during_market
+                if stale_during_market:
+                    status = "Stale 15m data"
+                elif passed:
                     status = "15m VWAP OK"
                 elif not above_vwap:
                     status = "Below 15m VWAP"
@@ -286,6 +311,7 @@ def fetch_intraday_15m_timing(symbols: list, now_ist: datetime = None) -> dict:
                     "ltp": round(last_px, 2),
                     "vwap_15m": round(vwap_15m, 2),
                     "fade_from_high_pct": round(fade_pct, 2),
+                    "bars": bars,
                 }
             except (KeyError, ValueError, TypeError, IndexError) as exc:
                 print(f"[15M TIMING WARNING] Could not process {sym}: {exc}")
@@ -514,7 +540,7 @@ def build_quant_reason(ind: dict, rs_rank: int) -> str:
     return " • ".join(reasons[:2])
 
 
-def ml_win_probability(ind: dict, delivery_pct: float, rs_rank: int, real_delivery: bool = False) -> float:
+def heuristic_setup_score(ind: dict, delivery_pct: float, rs_rank: int, real_delivery: bool = False) -> float:
     z = -0.60
     if ind["ltp"] > ind["ema20"]:
         z += 0.35
@@ -549,8 +575,35 @@ def ml_win_probability(ind: dict, delivery_pct: float, rs_rank: int, real_delive
     if real_delivery and delivery_pct >= 50.0:
         z += 0.30
 
-    prob = 1.0 / (1.0 + math.exp(-z))
-    return round(min(max(prob * 100.0, 35.0), 91.0), 1)
+    score = 1.0 / (1.0 + math.exp(-z))
+    return round(min(max(score * 100.0, 35.0), 91.0), 1)
+
+
+def resolve_long_barrier_exit(bar_open: float, bar_high: float, bar_low: float,
+                              stop_loss: float, target_price: float):
+    stop_hit = bar_low <= stop_loss
+    target_hit = bar_high >= target_price
+
+    # If both barriers are touched in one candle, use the conservative stop-first outcome.
+    if stop_hit:
+        fill_price = bar_open if bar_open <= stop_loss else stop_loss
+        return round(fill_price, 2), "STOP_LOSS_HIT"
+    if target_hit:
+        fill_price = bar_open if bar_open >= target_price else target_price
+        return round(fill_price, 2), "TARGET_HIT"
+    return None
+
+
+def normalize_ist_timestamp(value):
+    if value is None:
+        return None
+    try:
+        timestamp = pd.Timestamp(value)
+        if pd.isna(timestamp):
+            return None
+        return timestamp.tz_localize(IST) if timestamp.tzinfo is None else timestamp.tz_convert(IST)
+    except (TypeError, ValueError):
+        return None
 
 
 def compute_dynamic_etf_signal(sym: str, name: str, sector: str, ind: dict, vix_val) -> dict:
@@ -589,8 +642,8 @@ def compute_dynamic_etf_signal(sym: str, name: str, sector: str, ind: dict, vix_
 
     bull = max(45, min(92, int(bull)))
     bear = max(16, min(65, int(bear)))
-    ml_prob = round(min(88.0, max(58.0, 74.0 + (52.0 - rsi) * 0.35)), 1)
-    final_score = max(45, min(92, int(round(bull * 0.45 + (100 - bear) * 0.30 + ml_prob * 0.25))))
+    heuristic_score = round(min(88.0, max(58.0, 74.0 + (52.0 - rsi) * 0.35)), 1)
+    final_score = max(45, min(92, int(round(bull * 0.45 + (100 - bear) * 0.30 + heuristic_score * 0.25))))
     verdict = "STRONG BUY" if final_score >= 78 else ("BUY" if final_score >= 66 else "HOLD")
 
     return {
@@ -611,7 +664,7 @@ def compute_dynamic_etf_signal(sym: str, name: str, sector: str, ind: dict, vix_
         "intraday_timing": "SIP Core",
         "intraday_timing_passed": True,
         "news_headlines": [],
-        "ml_win_prob": ml_prob,
+        "ml_win_prob": heuristic_score,
         "bull_score": bull,
         "bear_score": bear,
         "final_score": final_score,
@@ -651,8 +704,8 @@ def compute_dynamic_bond_signal(sym: str, name: str, sector: str, df, vix_val, b
 
     bull = max(55, min(92, int(bull)))
     bear = max(12, min(45, int(bear)))
-    ml_prob = 86.0 if "LIQUID" in sym else 80.0
-    final_score = max(58, min(92, int(round(bull * 0.45 + (100 - bear) * 0.30 + ml_prob * 0.25))))
+    heuristic_score = 86.0 if "LIQUID" in sym else 80.0
+    final_score = max(58, min(92, int(round(bull * 0.45 + (100 - bear) * 0.30 + heuristic_score * 0.25))))
     verdict = "BUY" if final_score >= 66 else "HOLD"
 
     return {
@@ -673,7 +726,7 @@ def compute_dynamic_bond_signal(sym: str, name: str, sector: str, df, vix_val, b
         "intraday_timing": "Hold 1M+",
         "intraday_timing_passed": True,
         "news_headlines": [],
-        "ml_win_prob": ml_prob,
+        "ml_win_prob": heuristic_score,
         "bull_score": bull,
         "bear_score": bear,
         "final_score": final_score,
@@ -718,7 +771,7 @@ class MultiAgentDebateEngine:
         elif self.groq_key:
             self.mode = "Groq Dual (Bull + Bear)"
         else:
-            self.mode = "Quant + ML Fallback"
+            self.mode = "Quant + Heuristic Fallback"
 
     def _record_failure(self, reason: str):
         self.failure_counts[reason] = self.failure_counts.get(reason, 0) + 1
@@ -844,7 +897,7 @@ class MultiAgentDebateEngine:
         rsi = candidate["rsi"]
         vol_r = candidate["volume_ratio"]
         chg = candidate["change_pct"]
-        ml_p = candidate["ml_win_prob"]
+        heuristic_score = candidate["ml_win_prob"]
         deliv = candidate["delivery_pct"]
         dist_ema = candidate.get("dist_ema20_pct", 0.0)
         range_pos = candidate.get("range_pos", 0.5)
@@ -873,7 +926,8 @@ class MultiAgentDebateEngine:
             f"AboveEMA200={candidate.get('above_ema200', True)}, AccumRatio={accum}x, "
             f"DistEMA20={dist_ema:+.2f}%, 20DRangePos={range_pos:.2f}, VolRatio={vol_r}x, "
             f"Turnover=Rs.{turnover_cr}Cr, Delivery={deliv}%, R:R=1:{rr}, "
-            f"15mTiming={timing_15m}, Fundamentals={qual}, ML_Prob={ml_p}%, "
+            f"15mTiming={timing_15m}, Fundamentals={qual}, "
+            f"RuleBasedSetupScore={heuristic_score}/100 (heuristic, not a calibrated probability), "
             f"MarketBreadth={market_ctx.get('market_breadth_pct', 50)}% Above EMA20, "
             f"NiftyChg={market_ctx.get('nifty_change_pct', 0.0):+.2f}%, IndiaVIX={market_ctx.get('india_vix')}. "
             f"RecentNews=[{news_str}]. NewsRedFlags=[{flag_str}]"
@@ -963,7 +1017,7 @@ class MultiAgentDebateEngine:
         else:
             self.fallback_calls += 1
 
-        default_bull = min(78, max(45, int(q_score * 0.6 + ml_p * 0.35)))
+        default_bull = min(78, max(45, int(q_score * 0.6 + heuristic_score * 0.35)))
         default_bear = max(32, min(78, int(105 - q_score * 0.8 + (10 if rsi > 68 else 0) + (12 if red_flags else 0))))
 
         bull_score = live_bull_score if live_bull_score is not None else default_bull
@@ -983,7 +1037,7 @@ class MultiAgentDebateEngine:
             f"Watch 20D resistance ({int(range_pos*100)}% range), 15m timing ({timing_15m}), and RSI {rsi}."
         ))[:175]
 
-        final_score = int(round((bull_score * 0.40) + ((100 - bear_score) * 0.30) + (q_score * 0.15) + (ml_p * 0.15)))
+        final_score = int(round((bull_score * 0.40) + ((100 - bear_score) * 0.30) + (q_score * 0.15) + (heuristic_score * 0.15)))
         if not used_live_ai:
             final_score = min(final_score, 75)
         if red_flags:
@@ -1159,6 +1213,7 @@ def run_engine():
     is_eod_squareoff = mins_ist >= 15 * 60 + 15
     for t in trades:
         sym = t["symbol"]
+        t["strategy_version"] = t.get("strategy_version") or "legacy"
         if not t.get("sector") or t.get("sector") == "Equity":
             t["sector"] = meta_lookup.get(sym, (sym, "Equity"))[1]
 
@@ -1180,42 +1235,75 @@ def run_engine():
         if latest_px <= 0:
             continue
         t["todays_price"] = latest_px
-        t["current_price"] = latest_px
-        curr_sl = safe_float(t.get("stop_loss"), 0.0)
         qty = int(safe_float(t.get("qty"), 0))
-        pnl = round((latest_px - entry_px) * qty, 2)
-        pnl_pct = round(((latest_px - entry_px) / entry_px) * 100.0, 2) if entry_px > 0 else 0.0
-        t["pnl"] = pnl
-        t["pnl_pct"] = pnl_pct
+        last_processed = normalize_ist_timestamp(t.get("last_processed_bar_at"))
+        if last_processed is None:
+            opened_ts = parse_ist_label_ts(t.get("opened_at", ""))
+            if opened_ts > 0:
+                last_processed = pd.Timestamp(opened_ts, unit="s", tz="UTC").tz_convert(IST)
+
+        for bar in live_quote.get("bars", []):
+            bar_timestamp = normalize_ist_timestamp(bar.get("timestamp"))
+            if bar_timestamp is None or (last_processed is not None and bar_timestamp <= last_processed):
+                continue
+            if bar_timestamp + pd.Timedelta(minutes=15) > pd.Timestamp(now_ist):
+                continue
+
+            bar_open = safe_float(bar.get("open"), safe_float(bar.get("close"), latest_px))
+            bar_high = safe_float(bar.get("high"), bar_open)
+            bar_low = safe_float(bar.get("low"), bar_open)
+            bar_close = safe_float(bar.get("close"), latest_px)
+            curr_sl = safe_float(t.get("stop_loss"), 0.0)
+            barrier_exit = resolve_long_barrier_exit(
+                bar_open,
+                bar_high,
+                bar_low,
+                curr_sl,
+                safe_float(t.get("target_price"), float("inf")),
+            )
+            t["last_processed_bar_at"] = bar_timestamp.isoformat()
+            last_processed = bar_timestamp
+
+            if barrier_exit:
+                exit_px, close_reason = barrier_exit
+                if close_reason == "STOP_LOSS_HIT" and curr_sl >= entry_px:
+                    close_reason = "TRAILING_SL_HIT"
+                t["status"] = "CLOSED"
+                t["close_reason"] = close_reason
+                t["current_price"] = exit_px
+                t["pnl"] = round((exit_px - entry_px) * qty, 2)
+                t["pnl_pct"] = round(((exit_px - entry_px) / entry_px) * 100.0, 2) if entry_px > 0 else 0.0
+                t["closed_at"] = (bar_timestamp + pd.Timedelta(minutes=15)).strftime("%d %b %Y, %I:%M %p IST")
+                print(f"[TRADE] {close_reason}: {sym} filled at ₹{exit_px} from 15m OHLC.")
+                break
+
+            bar_pnl_pct = ((bar_close - entry_px) / entry_px) * 100.0 if entry_px > 0 else 0.0
+            t["current_price"] = bar_close
+            t["pnl"] = round((bar_close - entry_px) * qty, 2)
+            t["pnl_pct"] = round(bar_pnl_pct, 2)
+            if bar_pnl_pct >= 5.0:
+                trailed_sl = round(bar_close * 0.975, 2)
+                if trailed_sl > curr_sl:
+                    t["stop_loss"] = trailed_sl
+                    print(f"[TRAILING SL] {sym} (+{bar_pnl_pct:.2f}%): SL trailed to ₹{trailed_sl} for the next bar.")
+            elif bar_pnl_pct >= 3.0:
+                be_sl = round(entry_px * 1.002, 2)
+                if be_sl > curr_sl:
+                    t["stop_loss"] = be_sl
+                    print(f"[TRAILING SL] {sym} (+{bar_pnl_pct:.2f}%): SL locked at ₹{be_sl} for the next bar.")
+
+        if t["status"] != "OPEN":
+            continue
+
+        t["current_price"] = latest_px
+        t["pnl"] = round((latest_px - entry_px) * qty, 2)
+        t["pnl_pct"] = round(((latest_px - entry_px) / entry_px) * 100.0, 2) if entry_px > 0 else 0.0
 
         if dispatch_mode == "close_trade" and t["trade_id"] == target_close_id:
             t["status"] = "CLOSED"
             t["close_reason"] = "MANUAL_DASHBOARD_CLOSE"
             t["closed_at"] = ist_str
-            print(f"[TRADE] Manually closed trade {target_close_id} ({sym}) at ₹{latest_px}; P&L ₹{pnl}.")
-            continue
-
-        if pnl_pct >= 5.0:
-            trailed_sl = round(latest_px * 0.975, 2)
-            if trailed_sl > curr_sl:
-                t["stop_loss"] = trailed_sl
-                curr_sl = trailed_sl
-                print(f"[TRAILING SL] {sym} (+{pnl_pct}%): SL trailed up to ₹{curr_sl}")
-        elif pnl_pct >= 3.0:
-            be_sl = round(entry_px * 1.002, 2)
-            if be_sl > curr_sl:
-                t["stop_loss"] = be_sl
-                curr_sl = be_sl
-                print(f"[TRAILING SL] {sym} (+{pnl_pct}%): SL locked at breakeven ₹{curr_sl}")
-
-        if latest_px >= safe_float(t.get("target_price"), float("inf")):
-            t["status"] = "CLOSED"
-            t["close_reason"] = "TARGET_HIT"
-            t["closed_at"] = ist_str
-        elif latest_px <= curr_sl:
-            t["status"] = "CLOSED"
-            t["close_reason"] = "TRAILING_SL_HIT" if curr_sl >= entry_px else "STOP_LOSS_HIT"
-            t["closed_at"] = ist_str
+            print(f"[TRADE] Manually closed trade {target_close_id} ({sym}) at ₹{latest_px}; P&L ₹{t['pnl']}.")
         elif t["module"] == "INTRADAY" and is_eod_squareoff:
             t["status"] = "CLOSED"
             t["close_reason"] = "EOD_315PM_SQUAREOFF"
@@ -1269,7 +1357,7 @@ def run_engine():
         risk = ltp - sl_px
         reward = target_px - ltp
         rr_ratio = round(reward / risk, 2) if risk > 0 else 0.0
-        ml_prob = ml_win_probability(ind, deliv_pct, rs_rank=rs_rank, real_delivery=real_deliv)
+        heuristic_score = heuristic_setup_score(ind, deliv_pct, rs_rank=rs_rank, real_delivery=real_deliv)
 
         # Capture liquid stocks analyzed in the 50 to 80 score band for separate Watchlist tab
         if ind["avg_turnover_cr"] >= MIN_TURNOVER_CR and 50 <= q_score <= 80:
@@ -1293,7 +1381,7 @@ def run_engine():
                 "rr_ratio": rr_ratio,
                 "target_price": target_px,
                 "stop_loss": sl_px,
-                "ml_win_prob": ml_prob,
+                "ml_win_prob": heuristic_score,
                 "reason": build_quant_reason(ind, rs_rank),
             })
 
@@ -1328,7 +1416,7 @@ def run_engine():
             "range_pos": ind["range_pos"],
             "rr_ratio": rr_ratio,
             "quant_score": q_score,
-            "ml_win_prob": ml_prob,
+            "ml_win_prob": heuristic_score,
             "entry_price": ltp,
             "target_price": target_px,
             "stop_loss": sl_px,
@@ -1593,6 +1681,8 @@ def run_engine():
                 "close_reason": None,
                 "opened_at": ist_str,
                 "closed_at": None,
+                "strategy_version": "v4.4",
+                "last_processed_bar_at": None,
             }
             trades.insert(0, new_trade)
             open_symbols_set.add(sig["symbol"])
@@ -1639,6 +1729,7 @@ def run_engine():
 
     summary = {
         "app_version": "StockIntel Auto v4.4 Pro",
+        "scan_timestamp": now_ist.isoformat(),
         "ist_time_str": ist_str,
         "scan_date": today_str,
         "scan_count_today": scan_count_today,
