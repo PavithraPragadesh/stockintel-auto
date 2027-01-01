@@ -7,7 +7,7 @@ Zero-cost, 24/7 cloud-automated Nifty 500 market intelligence & paper-trading en
 - **`broker_feed.py`**: NSE Nifty 500 universe fetcher, FII/DII & Delivery % collector, and rate-limit-safe chunked `yfinance` downloader.
 - **`db_manager.py`**: Neon PostgreSQL connection sanitizer, retry handler, and scan-run / daily paper-trading history persistence.
 - **`docs/index.html`**: Live GitHub Pages dashboard with **Scan Now**, trade **Close**, daily P&L history, and a **Scan History** view showing GitHub Actions run status, failed steps, overdue scheduled slots, score sources, and run metrics.
-- **`.github/workflows/stockintel_v4.yml`**: GitHub Actions cron schedule during NSE market hours plus `workflow_dispatch` support for an external scheduler.
+- **`.github/workflows/stockintel_v4.yml`**: GitHub Actions cron schedule during NSE market hours, a 4:00 PM IST end-of-day scoring run, and `workflow_dispatch` support for an external scheduler.
 
 Paper-trading available cash is starting capital plus realized P&L minus open-trade cost basis; unrealized P&L affects equity, not spendable cash. New trades are skipped if their actual order cost would breach the cash reserve or exceed the per-trade allocation.
 
